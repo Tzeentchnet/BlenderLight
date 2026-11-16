@@ -1,4 +1,4 @@
-name: import_lwo
+name: BlenderLight CI
 
 on:
   push:
@@ -8,7 +8,8 @@ on:
     - cron: "0 0 * * *"
 
 jobs:
-  build:
+  validate:
+    name: Blender ${{ matrix.blender-version }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
