@@ -39,6 +39,30 @@ bl_info = {
 }
 
 
+def _prompt_for_images(message):
+    bpy.ops.wm.messagebox("INVOKE_DEFAULT", message=message, ob=True)
+
+
+def _finish_without_images():
+    """Build the pending import, leaving out any images that were not found."""
+    lwo = bpy.types.Scene.lwo
+    if lwo is None:
+        return
+
+    ch = bpy.types.Scene.ch
+    ch.cancel_search = True
+    try:
+        lwo.resolve_clips()
+        lwo.validate_lwo()
+        build_objects(lwo, ch)
+    finally:
+        ch.cancel_search = False
+        bpy.types.Scene.lwo = None
+
+    # Blender does not add an undo step when an operator is cancelled.
+    bpy.ops.ed.undo_push(message="Import LWO")
+
+
 class _choices:
     __slots__ = (
         "add_subd_mod",
@@ -92,6 +116,10 @@ class WM_OT_messagebox(Operator):
             bpy.ops.wm.lwo_open_browser("INVOKE_DEFAULT")
         return {"FINISHED"}
 
+    def cancel(self, context):  # gui: no cover
+        if self.ob:
+            _finish_without_images()
+
     def draw(self, context):  # gui: no cover
         self.layout.label(text=self.message)
         self.layout.label(text="")
@@ -112,6 +140,7 @@ class WM_OT_lwo_file_browser(Operator):
         name="Cancel Search",
         description="If no further images are to be found",
         default=False,
+        options={"SKIP_SAVE"},
     )
 
     def invoke(self, context, event):  # gui: no cover
@@ -119,7 +148,10 @@ class WM_OT_lwo_file_browser(Operator):
         wm.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
-    def execute(self, context):  # gui: no cover
+    def cancel(self, context):  # gui: no cover
+        _finish_without_images()
+
+    def execute(self, context):
         lwo = bpy.types.Scene.lwo
         ch = bpy.types.Scene.ch
         if lwo is None:
@@ -134,13 +166,18 @@ class WM_OT_lwo_file_browser(Operator):
             lwo.validate_lwo()
             build_objects(lwo, ch)
         except lwoNoImageFoundException as err:
-            bpy.ops.wm.messagebox("INVOKE_DEFAULT", message=str(err), ob=True)
+            # Keep the import pending so that another folder can be searched.
+            _prompt_for_images(str(err))
+            return {"FINISHED"}
         except Exception as err:
             self.report({"ERROR"}, f"Browser operation failed: {err}")
-            return {"CANCELLED"}
+            result = {"CANCELLED"}
+        else:
+            result = {"FINISHED"}
 
         bpy.types.Scene.lwo = None
-        return {"FINISHED"}
+        ch.cancel_search = False  # The choice applies to this import only.
+        return result
 
 
 class IMPORT_OT_lwo(Operator, ImportHelper):
@@ -238,9 +275,7 @@ class IMPORT_OT_lwo(Operator, ImportHelper):
         except lwoNoImageFoundException as err:
             if bpy.app.background:
                 raise err
-            bpy.ops.wm.messagebox(
-                "INVOKE_DEFAULT", message=str(err), ob=True
-            )  # gui: no cover
+            _prompt_for_images(str(err))  # gui: no cover
             return {"FINISHED"}
         except Exception as err:
             bpy.types.Scene.lwo = None

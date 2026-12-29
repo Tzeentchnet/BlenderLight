@@ -18,10 +18,57 @@
 
 # Copyright (C) 2026 Kenneth Peters
 
+from itertools import chain
+
 import bpy
 import mathutils
 import numpy as np
+from bpy_extras.mesh_utils import ngon_tessellate
 from .gen_material import lwo2cycles, get_existing
+
+
+def _newell_normal(points):
+    """Return the area-weighted normal of a closed outline."""
+    normal = mathutils.Vector((0.0, 0.0, 0.0))
+    for index, point in enumerate(points):
+        normal += points[index - 1].cross(point)
+    return normal
+
+
+def _split_polygon(coordinates, polygon):
+    """Convert a polygon that repeats a point into faces Blender accepts.
+
+    LightWave cuts holes by running the outline in and back out along the same
+    edge, which visits those points twice. A Blender face cannot do that.
+    """
+    outline = [
+        point_id
+        for index, point_id in enumerate(polygon)
+        if point_id != polygon[index - 1]
+    ]
+    if len(set(outline)) < 3:
+        return []
+    if len(set(outline)) == len(outline):
+        return [outline]
+
+    points = [mathutils.Vector(coordinates[point_id].tolist()) for point_id in outline]
+    normal = _newell_normal(points)
+    faces = []
+    for triangle in ngon_tessellate(points, list(range(len(points))), debug_print=False):
+        face = [outline[index] for index in triangle]
+        if len(set(face)) < 3:
+            continue
+        if _newell_normal([points[index] for index in triangle]).dot(normal) < 0.0:
+            face.reverse()
+        faces.append(face)
+    return faces
+
+
+def _polygon_loops(source_polygon_id, polygon_remap, loop_starts, polygon_sizes):
+    """Yield the loops of every face made from a LightWave polygon."""
+    for face_id in polygon_remap.get(source_polygon_id, ()):
+        start = int(loop_starts[face_id])
+        yield from range(start, start + int(polygon_sizes[face_id]))
 
 
 def _create_mesh(name, points, polygons):
@@ -31,32 +78,9 @@ def _create_mesh(name, points, polygons):
     if coordinates.ndim != 2 or coordinates.shape[1] != 3:
         raise ValueError(f"Layer {name!r} has invalid point data")
 
-    face_data = [
-        (polygon_id, polygon)
-        for polygon_id, polygon in enumerate(polygons)
-        if len(polygon) >= 3
-    ]
-    loose_edges = [polygon for polygon in polygons if len(polygon) == 2]
-    polygon_remap = {
-        polygon_id: face_id
-        for face_id, (polygon_id, _) in enumerate(face_data)
-    }
-
-    polygon_sizes = np.fromiter(
-        (len(polygon) for _, polygon in face_data),
-        dtype=np.int32,
-        count=len(face_data),
-    )
-
-    loop_count = int(polygon_sizes.sum())
-    loop_vertices = np.fromiter(
-        (vertex for _, polygon in face_data for vertex in polygon),
-        dtype=np.int32,
-        count=loop_count,
-    )
-    loose_edge_vertices = np.asarray(loose_edges, dtype=np.int32).reshape((-1, 2))
-    referenced_vertices = np.concatenate(
-        (loop_vertices, loose_edge_vertices.ravel())
+    referenced_vertices = np.fromiter(
+        chain.from_iterable(polygon for polygon in polygons if len(polygon) >= 2),
+        dtype=np.int64,
     )
     if referenced_vertices.size and (
         int(referenced_vertices.min()) < 0
@@ -64,15 +88,62 @@ def _create_mesh(name, points, polygons):
     ):
         raise ValueError(f"Layer {name!r} contains an out-of-range point index")
 
-    loop_starts = np.zeros(len(face_data), dtype=np.int32)
-    if len(face_data) > 1:
+    # Blender requires that a face never repeats a vertex and that no two faces
+    # use the same set of vertices. LightWave files break both rules.
+    faces = []
+    polygon_remap = {}  # LightWave polygon index -> Blender face indices
+    used_vertex_sets = set()
+    split_count = 0
+    duplicate_count = 0
+    for polygon_id, polygon in enumerate(polygons):
+        if len(polygon) < 3:
+            continue
+        pieces = (polygon,)
+        if len(set(polygon)) != len(polygon):
+            pieces = _split_polygon(coordinates, polygon)
+            split_count += 1
+        for piece in pieces:
+            vertex_set = tuple(sorted(piece))
+            if vertex_set in used_vertex_sets:
+                duplicate_count += 1
+                continue
+            used_vertex_sets.add(vertex_set)
+            polygon_remap.setdefault(polygon_id, []).append(len(faces))
+            faces.append(piece)
+    if split_count:
+        print(f"Rebuilt {split_count} polygons that repeat a point")
+    if duplicate_count:
+        print(f"Skipped {duplicate_count} duplicate faces")
+
+    loose_edges = [
+        polygon
+        for polygon in polygons
+        if len(polygon) == 2 and polygon[0] != polygon[1]
+    ]
+
+    polygon_sizes = np.fromiter(
+        (len(face) for face in faces),
+        dtype=np.int32,
+        count=len(faces),
+    )
+
+    loop_count = int(polygon_sizes.sum())
+    loop_vertices = np.fromiter(
+        chain.from_iterable(faces),
+        dtype=np.int32,
+        count=loop_count,
+    )
+    loose_edge_vertices = np.asarray(loose_edges, dtype=np.int32).reshape((-1, 2))
+
+    loop_starts = np.zeros(len(faces), dtype=np.int32)
+    if len(faces) > 1:
         np.cumsum(polygon_sizes[:-1], out=loop_starts[1:])
 
     mesh = bpy.data.meshes.new(name)
     mesh.vertices.add(len(coordinates))
     mesh.edges.add(len(loose_edge_vertices))
     mesh.loops.add(loop_count)
-    mesh.polygons.add(len(face_data))
+    mesh.polygons.add(len(faces))
     mesh.vertices.foreach_set("co", coordinates.ravel())
     if len(loose_edge_vertices):
         mesh.edges.foreach_set("vertices", loose_edge_vertices.ravel())
@@ -106,9 +177,9 @@ def _set_materials(mesh, layer_data, lwo, polygon_remap):
         mesh.materials.append(material.mat)
         face_indices = np.asarray(
             [
-                polygon_remap[polygon_id]
+                face_id
                 for polygon_id in polygon_indices
-                if polygon_id in polygon_remap
+                for face_id in polygon_remap.get(polygon_id, ())
             ],
             dtype=np.int32,
         )
@@ -165,12 +236,9 @@ def _set_color_attributes(
         loop_colors = point_colors[loop_vertices].copy()
 
         for source_polygon_id, face_colors in map_data.get("FaceMap", {}).items():
-            polygon_id = polygon_remap.get(source_polygon_id)
-            if polygon_id is None:
-                continue
-            start = int(loop_starts[polygon_id])
-            end = start + int(polygon_sizes[polygon_id])
-            for loop_index in range(start, end):
+            for loop_index in _polygon_loops(
+                source_polygon_id, polygon_remap, loop_starts, polygon_sizes
+            ):
                 color = face_colors.get(int(loop_vertices[loop_index]))
                 if color is not None:
                     loop_colors[loop_index] = _to_rgba(color)
@@ -209,12 +277,9 @@ def _set_uv_layers(
 
         face_map = layer_data.uvmaps_vmad.get(map_name, {}).get("FaceMap", {})
         for source_polygon_id, face_uvs in face_map.items():
-            polygon_id = polygon_remap.get(source_polygon_id)
-            if polygon_id is None:
-                continue
-            start = int(loop_starts[polygon_id])
-            end = start + int(polygon_sizes[polygon_id])
-            for loop_index in range(start, end):
+            for loop_index in _polygon_loops(
+                source_polygon_id, polygon_remap, loop_starts, polygon_sizes
+            ):
                 uv = face_uvs.get(int(loop_vertices[loop_index]))
                 if uv is not None:
                     loop_uvs[loop_index] = uv
@@ -261,19 +326,13 @@ def _set_custom_normals(
 
     loop_normals = vertex_normals[loop_vertices].copy()
     for source_polygon_id, normals in layer_data.lnorms.items():
-        polygon_id = polygon_remap.get(source_polygon_id)
-        if polygon_id is None:
-            continue
-        start = int(loop_starts[polygon_id])
-        end = start + int(polygon_sizes[polygon_id])
-        polygon_loops = {
-            int(loop_vertices[loop_index]): loop_index
-            for loop_index in range(start, end)
-        }
-        for point_id, x, y, z in normals:
-            loop_index = polygon_loops.get(point_id)
-            if loop_index is not None:
-                loop_normals[loop_index] = (x, y, z)
+        point_normals = {point_id: (x, y, z) for point_id, x, y, z in normals}
+        for loop_index in _polygon_loops(
+            source_polygon_id, polygon_remap, loop_starts, polygon_sizes
+        ):
+            normal = point_normals.get(int(loop_vertices[loop_index]))
+            if normal is not None:
+                loop_normals[loop_index] = normal
     _normalize(loop_normals)
     normal_attribute = mesh.attributes.new(
         name="custom_normal",
@@ -390,10 +449,11 @@ def build_objects(lwo, ch):
         bpy.context.view_layer.objects.active = ob
         ob.select_set(state=True)
 
-        ob_dict[layer_data.index] = [ob, layer_data.parent_index]
+        pivot = mathutils.Vector(layer_data.pivot)
+        ob_dict[layer_data.index] = [ob, layer_data.parent_index, pivot]
 
         # Move the object so the pivot is in the right place.
-        ob.location = layer_data.pivot
+        ob.location = pivot
 
         _set_materials(me, layer_data, lwo, polygon_remap)
 
@@ -477,7 +537,9 @@ def build_objects(lwo, ch):
         if ob_dict[ob_key][1] != -1 and ob_dict[ob_key][1] in ob_dict:
             parent_ob = ob_dict[ob_dict[ob_key][1]]
             ob_dict[ob_key][0].parent = parent_ob[0]
-            ob_dict[ob_key][0].location -= parent_ob[0].location
+            # Pivots are in world space. The parent's own location may already be
+            # relative to its parent, so work from the pivots instead.
+            ob_dict[ob_key][0].location = ob_dict[ob_key][2] - parent_ob[2]
         elif len(ob_dict.keys()) > 1:
             ob_dict[ob_key][0].parent = empty
 

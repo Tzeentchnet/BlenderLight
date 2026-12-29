@@ -199,7 +199,7 @@ class _surf_texture(_lwo_base):
     )
 
     def __init__(self):
-        self.clipid = 1
+        self.clipid = 0  # No image
         self.opac = 1.0
         self.opactype = 0
         self.enab = True
@@ -1477,6 +1477,8 @@ class lwoObject:
             surf_data = self.surfs[surf_key]
             for textures_type in surf_data.textures.keys():
                 for texture in surf_data.textures[textures_type]:
+                    if texture.type != "IMAP":
+                        continue  # Procedurals, gradients and shaders have no image.
                     ci = texture.clipid
                     if ci not in self.clips.keys():
                         # if ci not in self.ch.images.keys():
