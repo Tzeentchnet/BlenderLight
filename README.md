@@ -63,6 +63,7 @@ python -m flake8 io_scene_lwo scripts\validate_blender52.py
 & "D:\Blender Foundation\Blender 5.2\blender.exe" `
   --background `
   --factory-startup `
+  --python-exit-code 1 `
   --python scripts\validate_blender52.py
 ```
 

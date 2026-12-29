@@ -4,7 +4,6 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
 LICENSE text eol=lf
-Makefile text eol=lf
 *.md text eol=lf
 *.py text eol=lf
 *.toml text eol=lf
