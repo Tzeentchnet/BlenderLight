@@ -19,6 +19,9 @@
 # Copyright (C) 2010 Ken Nign
 # Copyright (C) 2026 Kenneth Peters
 
+# The text in Blender's property annotations isn't Python code:
+# flake8: noqa: F722,F821
+
 import os
 import traceback
 

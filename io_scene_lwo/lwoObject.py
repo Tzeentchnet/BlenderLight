@@ -16,49 +16,22 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
+# Copyright (C) 2019-2026 Dave Keeshan
 # Copyright (C) 2026 Kenneth Peters
 
 import copy
 import math
 import os
 import struct
-from pprint import pprint
-from collections import OrderedDict
 from .chunk import Chunk
 from .find_files import ImageFinder
-
-DEBUG = False
 
 
 class lwoUnsupportedFileException(Exception):
     pass
 
 
-class _lwo_base:
-    def __eq__(self, x):
-        if not isinstance(x, self.__class__):
-            return False
-        for k in self.__slots__:
-            a = getattr(self, k)
-            b = getattr(x, k)
-            if not a == b:
-                print(f"{k} mismatch:")
-                print(f"\t{a} != {b}")
-                return False
-        return True
-
-    @property
-    def dict(self):
-        d = OrderedDict()
-        for k in self.__slots__:
-            d[k] = getattr(self, k)
-        return d
-
-    def __repr__(self):
-        return str(self.dict)
-
-
-class _obj_layer(_lwo_base):
+class _obj_layer:
     __slots__ = (
         "name",
         "index",
@@ -121,10 +94,9 @@ def _first_layer():
     return layer
 
 
-class _obj_surf(_lwo_base):
+class _obj_surf:
     __slots__ = (
         "name",
-        "source_name",
         "colr",
         "diff",
         "lumi",
@@ -136,22 +108,17 @@ class _obj_surf(_lwo_base):
         "rblr",
         "tran",
         "rind",
-        "tblr",
-        "trnl",
         "glos",
-        "shrp",
         "bump",
         "angle",
         "smooth",
         "rough",
         "metal",
-        "double_sided",
         "textures",
     )
 
     def __init__(self):
         self.name = "Default"
-        self.source_name = ""
         self.colr = [0.78431, 0.78431, 0.78431]  # What LightWave starts with
         self.diff = 1.0  # Diffuse
         self.lumi = 0.0  # Luminosity
@@ -163,46 +130,16 @@ class _obj_surf(_lwo_base):
         self.rblr = 0.0  # Reflection Bluring
         self.tran = 0.0  # Transparency (the opposite of Blender's Alpha value)
         self.rind = 1.0  # RT Transparency IOR
-        self.tblr = 0.0  # Refraction Bluring
-        self.trnl = 0.0  # Translucency
         self.glos = 0.4  # Glossiness
-        self.shrp = 0.0  # Diffuse Sharpness
         self.bump = 1.0  # Bump
         self.angle = 0.0  # Largest angle that is smoothed, in radians
         self.smooth = False  # Surface Smoothing
         self.rough = None
         self.metal = 0.0
-        self.double_sided = False
         self.textures = {}  # Textures list
 
-    def lwoprint(self):  # debug: no cover
-        print("SURFACE")
-        print(f"Surface Name:       {self.name}")
-        print(
-            f"Color:              {int(self.colr[0]*256)} {int(self.colr[1]*256)} {int(self.colr[2]*256)}"
-        )
-        print(f"Luminosity:         {self.lumi*100:>8.1f}%")
-        print(f"Diffuse:            {self.diff*100:>8.1f}%")
-        print(f"Specular:           {self.spec*100:>8.1f}%")
-        print(f"Glossiness:         {self.glos*100:>8.1f}%")
-        print(f"Reflection:         {self.refl*100:>8.1f}%")
-        print(f"Transparency:       {self.tran*100:>8.1f}%")
-        print(f"Refraction Index:   {self.rind:>8.1f}")
-        print(f"Translucency:       {self.trnl*100:>8.1f}%")
-        print(f"Bump:               {self.bump*100:>8.1f}%")
-        print(f"Smoothing:          {self.smooth:>8}")
-        print(f"Smooth Threshold:   {math.degrees(self.angle):>8.1f}")
-        print(f"Reflection Bluring: {self.rblr*100:>8.1f}%")
-        print(f"Refraction Bluring: {self.tblr*100:>8.1f}%")
-        print(f"Diffuse Sharpness:  {self.shrp*100:>8.1f}%")
-        print()
-        for textures_type in self.textures.keys():
-            print(textures_type)
-            for texture in self.textures[textures_type]:
-                texture.lwoprint(indent=1)
 
-
-class _gradient(_lwo_base):
+class _gradient:
     """The colors that a gradient layer gives to the values of its input."""
 
     __slots__ = ("parameter", "item", "end", "keys", "spans")
@@ -215,7 +152,7 @@ class _gradient(_lwo_base):
         self.spans = []  # How the colors change before each key, see _SPANS
 
 
-class _surf_texture(_lwo_base):
+class _surf_texture:
     __slots__ = (
         "opac",
         "opactype",
@@ -267,20 +204,6 @@ class _surf_texture(_lwo_base):
         self.gradient = None
         self.image = None
         self.nega = None
-
-    def lwoprint(self, indent=0):  # debug: no cover
-        print("TEXTURE")
-        print(f"ClipID:         {self.clipid}")
-        print(f"Opacity:        {self.opac*100:.1f}%")
-        print(f"Opacity Type:   {self.opactype}")
-        print(f"Enabled:        {self.enab}")
-        print(f"Projection:     {self.projection}")
-        print(f"UVname:         {self.uvname}")
-        print(f"Channel:        {self.channel}")
-        print(f"Type:           {self.type}")
-        print(f"Function:       {self.func}")
-        print(f"Image:          {self.image}")
-        print()
 
 
 def read_lwostring(raw_name):
@@ -1089,7 +1012,7 @@ def read_surf_3(surf_bytes, lwo):
     surf = _obj_surf()
     surf.name, name_len = read_lwostring(surf_bytes[offset:])
     offset += name_len
-    surf.source_name, source_len = read_lwostring(surf_bytes[offset:])
+    _, source_len = read_lwostring(surf_bytes[offset:])  # The parent surface
     offset += source_len
     surface_data = surf_bytes[offset:]
 
@@ -1101,10 +1024,7 @@ def read_surf_3(surf_bytes, lwo):
         b"RBLR": "rblr",
         b"TRAN": "tran",
         b"RIND": "rind",
-        b"TBLR": "tblr",
-        b"TRNL": "trnl",
         b"GLOS": "glos",
-        b"SHRP": "shrp",
         b"BUMP": "bump",
     }
     color_chunks = list(_find_lwo3_blocks(surface_data, b"COLR"))
@@ -1121,10 +1041,6 @@ def read_surf_3(surf_bytes, lwo):
         surf.angle = smoothing_angle
         surf.smooth = smoothing_angle > 0.0
 
-    side_chunks = list(_find_lwo3_blocks(surface_data, b"SIDE"))
-    if side_chunks and len(side_chunks[-1]) >= 2:
-        surf.double_sided = struct.unpack(">H", side_chunks[-1][:2])[0] == 3
-
     entry_properties = {
         "Color": "colr",
         "Diffuse": "diff",
@@ -1136,9 +1052,6 @@ def read_surf_3(surf_bytes, lwo):
         "Metallic": "metal",
         "Transparency": "tran",
         "Refraction Index": "rind",
-        "Refraction Blur": "tblr",
-        "Translucency": "trnl",
-        "Diffuse Sharpness": "shrp",
         "Bump Height": "bump",
     }
     texture_channels = {
@@ -1253,16 +1166,14 @@ _LWO2_VALUES = {
     b"RBLR": "rblr",
     b"TRAN": "tran",
     b"RIND": "rind",
-    b"TBLR": "tblr",
-    b"TRNL": "trnl",
     b"GLOS": "glos",
-    b"SHRP": "shrp",
     b"BUMP": "bump",
 }
 # The ones that nothing is done with
 _LWO2_UNUSED = {
     *(b"VERS", b"NODS", b"GVAL", b"NVSK", b"CLRF", b"CLRH", b"ADTR", b"SIDE"),
     *(b"TROP", b"ALPH", b"BUF1", b"BUF2", b"BUF3", b"BUF4"),
+    *(b"TBLR", b"TRNL", b"SHRP"),
 }
 
 
@@ -1276,7 +1187,7 @@ def read_surf(surf_bytes, lwo):
     if len(name) != 0:
         surf.name = name
 
-    surf.source_name, source_len = read_lwostring(surf_bytes[name_len:])
+    _, source_len = read_lwostring(surf_bytes[name_len:])  # The parent surface
     for name, data in _iter_lwo2_blocks(surf_bytes[name_len + source_len :]):
         # Don't bother with any envelopes for now, they come after the value.
         if name == b"COLR":
@@ -1468,32 +1379,14 @@ def read_surf_5(surf_bytes, lwo):
 
 class lwoObject:
     def __init__(self, filename):
-        self.name, self.ext = os.path.splitext(os.path.basename(filename))
+        self.name = os.path.splitext(os.path.basename(filename))[0]
         self.filename = os.path.abspath(filename)
-        self.dirpath = os.path.dirname(self.filename)
         self.layers = []
         self.surfs = {}
         self.materials = {}
         self.tags = []
         self.clips = {}
         self.images = []
-
-    def __eq__(self, x):
-        __slots__ = (
-            "layers",
-            "surfs",
-            "tags",
-            "clips",
-            "images",
-        )
-        for k in __slots__:
-            a = getattr(self, k)
-            b = getattr(x, k)
-            if not a == b:
-                #                 print(f"{k} mismatch:")
-                #                 print(f"\t{a} != {b}")
-                return False
-        return True
 
     def read(self, ch):
         self.ch = ch
@@ -1525,22 +1418,6 @@ class lwoObject:
                     )
             finally:
                 del self.f
-
-    def pprint(self):
-
-        layers = []
-        for x in self.layers:
-            layers.append(x.dict)
-        surfs = {}
-        for x in self.surfs:
-            surfs[x] = self.surfs[x].dict
-        d = OrderedDict()
-        d["layers"] = (layers,)
-        d["surfs"] = (surfs,)
-        d["tags"] = (self.tags,)
-        d["clips"] = (self.clips,)
-        d["images"] = (self.images,)
-        pprint(d)
 
     def resolve_clips(self):
         """Look for the images, and return the stored paths of the missing ones."""
