@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import tomllib
@@ -172,6 +173,26 @@ def validate_polygon_with_hole():
         (actual - expected).length < 1e-3 * expected.length,
         f"polygon area changed from {expected.length} to {actual.length}",
     )
+    require(len(mesh.polygons) == 2, f"a flat hole takes {len(mesh.polygons)} faces")
+
+
+def validate_bent_polygon_with_hole(folder):
+    """Blender could fold a large bent face in another place, so it has flat ones."""
+    outer = ((-2, -2), (0, -2), (2, -2), (2, 2), (0, 2), (-2, 2))
+    inner = ((-1, -1), (-1, 1), (0, 1), (1, 1), (1, -1), (0, -1))
+    points = [(x, 0.6 * abs(x), z) for x, z in (*outer, *inner)]
+    mesh = import_synthetic(
+        folder,
+        "bent.lwo",
+        b"LWO2",
+        lwo.layer(),
+        lwo.points(points),
+        lwo.polygons([(0, 1, 2, 3, 4, 5, 0, 6, 11, 10, 9, 8, 7, 6)]),
+    ).data
+    for face in mesh.polygons:
+        corners = [mesh.vertices[index].co for index in face.vertices]
+        height = max(abs(face.normal.dot(corner - corners[0])) for corner in corners)
+        require(height < 1e-4, f"a face with {len(corners)} corners is bent by {height}")
 
 
 def validate_nested_layers():
@@ -189,9 +210,132 @@ def validate_procedural_textures():
     import_fixture(
         "tests/assimp/src/LWO/LWO2/LWSReferences/QuickDraw--Arm-Tip.lwo"
     )
-    material = bpy.data.materials["QuickDraw_Plating_Dark"]
-    images = [node for node in material.node_tree.nodes if node.type == "TEX_IMAGE"]
-    require(not images, "procedural texture was given an image")
+    nodes = bpy.data.materials["QuickDraw_Plating_Dark"].node_tree.nodes
+    types = {node.type for node in nodes}
+    require("TEX_IMAGE" not in types, "procedural texture was given an image")
+    require("TEX_NOISE" in types, "procedural texture has no noise")
+    (place,) = [node for node in nodes if node.type == "MAPPING"]
+    size = place.inputs["Scale"].default_value
+    require(close(size, (0.3, 0.3, 0.3)), f"procedural texture has the size {size[:]}")
+    (opacity,) = [node for node in nodes if node.type == "MATH"]
+    require(close(opacity.inputs[1].default_value, 0.5), "texture has another opacity")
+
+    nodes = bpy.data.materials["QuickDraw_Metal_Chrome"].node_tree.nodes
+    (image,) = [node for node in nodes if node.type == "TEX_ENVIRONMENT"]
+    require("Chrome" in image.image.name, "chrome has another reflection image")
+    (reflection,) = [node for node in nodes if node.type == "EMISSION"]
+    require(close(reflection.inputs["Strength"].default_value, 0.25), "reflection")
+
+
+def validate_patterns(folder):
+    """Every function that can be translated, in the new and in the old format."""
+    noise = struct.pack(">Iff", 3, 2.0, 0.5)
+    functions = {
+        "Fractal Noise": (noise, "TEX_NOISE"),
+        "Turbulence": (noise, "TEX_NOISE"),
+        "Crumple": (struct.pack(">If", 4, 0.75), "TEX_VORONOI"),
+        "Crust": (lwo.floats(0.3, 0.1, 0.2), "TEX_VORONOI"),
+        "Grid": (lwo.floats(0.1, 1.0), "SEPXYZ"),
+        "Wood": (struct.pack(">Ifff", 3, 0.2, 0.3, 4.0), "VECT_MATH"),
+        "Value": (b"", "MIX"),
+    }
+    names = [*functions, "Unknown", "Broken"]
+    layers = {
+        name: lwo.procedural(b"COLR", name, data, (0.1, 0.2, 0.3))
+        for name, (data, _) in functions.items()
+    }
+    layers["Unknown"] = lwo.procedural(b"COLR", "Plugin", b"\1\2", (1, 1, 1))
+    layers["Broken"] = lwo.procedural(b"COLR", "Wood", b"\1\2", (1, 1, 1))
+    mesh = import_synthetic(
+        folder,
+        "patterns.lwo",
+        b"LWO2",
+        lwo.tags(*names),
+        lwo.layer(pivot=(1, 0, 0)),
+        lwo.points(lwo.SQUARE * len(names)),
+        lwo.polygons([range(4 * i, 4 * i + 4) for i in range(len(names))]),
+        lwo.surface_tags(range(len(names))),
+        *(lwo.surface(name, layers[name]) for name in names),
+    ).data
+    require("lwo_position" in mesh.attributes, "patterns don't ignore the pivot")
+    for name in names:
+        material = bpy.data.materials[name]
+        color = shader_of(material).inputs["Base Color"]
+        require(color.is_linked == (name in functions), f"{name} color")
+        if name in functions:
+            types = {node.type for node in material.node_tree.nodes}
+            require(functions[name][1] in types, f"{name} has the nodes {types}")
+
+    import_synthetic(
+        folder,
+        "old_patterns.lwo",
+        b"LWOB",
+        lwo.chunk(b"SRFS", lwo.string("Old")),
+        lwo.points(lwo.SQUARE),
+        lwo.old_polygons([((0, 1, 2, 3), 1, ())]),
+        lwo.old_surface(
+            "Old",
+            lwo.block(b"DIFF", lwo.shorts(256)),
+            lwo.block(b"DTEX", lwo.string("Fractal Noise")),
+            lwo.block(b"TVAL", lwo.shorts(64)),
+            lwo.block(b"TSIZ", lwo.floats(4, 2, 1)),
+            lwo.block(b"TFP0", lwo.floats(2.0)),
+            lwo.block(b"TIP0", lwo.shorts(5)),
+        ),
+    )
+    nodes = bpy.data.materials["Old"].node_tree.nodes
+    (texture,) = [node for node in nodes if node.type == "TEX_NOISE"]
+    require(texture.inputs["Detail"].default_value == 4.0, "old noise has another detail")
+    (place,) = [node for node in nodes if node.type == "MAPPING"]
+    require(close(place.inputs["Scale"].default_value, (4, 1, 2)), "old noise size")
+    values = [tuple(n.inputs["B"].default_value) for n in nodes if n.type == "MIX"]
+    require(any(close(value[:3], (0.25,) * 3) for value in values), "old noise value")
+
+
+def validate_bumps_and_reflections(folder):
+    write_image(folder, "used.png")
+    placed = (lwo.block(b"PROJ", lwo.shorts(0)), lwo.block(b"AXIS", lwo.shorts(1)))
+    size = lwo.block(b"TMAP", lwo.block(b"SIZE", lwo.floats(10, 1, 5) + lwo.shorts(0)))
+    mapped = (lwo.block(b"PROJ", lwo.shorts(5)), lwo.block(b"VMAP", lwo.string("Map")))
+    noise = struct.pack(">Iff", 3, 0.5, 0.5)
+    names = ("Projected", "Mapped", "Noise", "Mirror")
+    points = [(8 * x, 0, 8 * z) for x, z, _ in lwo.SQUARE]
+    # The square of 8 by 8 has a quarter of the image, which is 16 by 16 then.
+    uvs = {index: (x / 2, z / 2) for index, (x, z, _) in enumerate(lwo.SQUARE)}
+    import_synthetic(
+        folder,
+        "bumps.lwo",
+        b"LWO2",
+        lwo.tags(*names),
+        lwo.layer(),
+        lwo.points(points * 4),
+        lwo.polygons([range(4 * i, 4 * i + 4) for i in range(4)]),
+        lwo.surface_tags(range(4)),
+        lwo.point_map(
+            b"TXUV", "Map", 2, {4 * i + k: uvs[k] for i in range(4) for k in range(4)}
+        ),
+        lwo.image(1, "used.png"),
+        lwo.surface("Projected", lwo.texture(b"BUMP", 1, *placed, size)),
+        lwo.surface("Mapped", lwo.texture(b"BUMP", 1, *mapped)),
+        lwo.surface(
+            "Noise",
+            lwo.block(b"BUMP", lwo.floats(0.5)),
+            lwo.procedural(b"BUMP", "Fractal Noise", noise, (0.8,), size=(3, 3, 3)),
+        ),
+        lwo.surface("Mirror", lwo.block(b"REFL", lwo.floats(0.5))),
+    )
+    for name, height in (("Projected", 0.02), ("Mapped", 0.032), ("Noise", 0.12)):
+        nodes = bpy.data.materials[name].node_tree.nodes
+        (bump,) = [node for node in nodes if node.type == "BUMP"]
+        distance = bump.inputs["Distance"].default_value
+        require(close(distance, height), f"{name} bumps are {distance} high")
+        require(bump.outputs["Normal"].is_linked, f"{name} bumps are not used")
+
+    tree = bpy.data.materials["Mirror"].node_tree
+    (glossy,) = [node for node in tree.nodes if node.type == "BSDF_GLOSSY"]
+    require(close(glossy.inputs["Color"].default_value[:3], (0.5,) * 3), "reflection")
+    surface = tree.get_output_node("ALL").inputs["Surface"].links[0].from_node
+    require(surface.type == "ADD_SHADER", "the reflection is not used")
 
 
 def validate_missing_image_prompt():
@@ -442,7 +586,8 @@ def validate_new_texture_layers(folder):
     reset_importer()
     parsed = io_scene_lwo.lwoObject(str(hull / "interceptor_hull.lwo"))
     parsed.read(bpy.types.Scene.ch)
-    (texture,) = parsed.surfs["inc_hull"].textures["DIFF"]
+    noise, texture = parsed.surfs["inc_hull"].textures["DIFF"]
+    require((noise.type, noise.func) == ("PROC", "Fractal Noise"), "noise is not read")
     require(texture.size == (100.0, 100.0, 100.0), f"hull size is {texture.size}")
     require(texture.center == (0.0, 0.0, 0.0), f"hull center is {texture.center}")
 
@@ -592,6 +737,7 @@ def main():
             ("Blender 5.2 color attributes", validate_color_attributes),
             ("Blender 5.2 custom normals", validate_custom_normals),
             ("polygon with a hole", validate_polygon_with_hole),
+            ("bent polygon with a hole", in_folder(validate_bent_polygon_with_hole)),
             ("nested layer positions", validate_nested_layers),
             ("procedural textures", validate_procedural_textures),
             ("missing image prompt", validate_missing_image_prompt),
@@ -601,6 +747,8 @@ def main():
             ("point and corner maps", in_folder(validate_point_and_corner_maps)),
             ("material values and images", in_folder(validate_materials)),
             ("LWO3 texture layers", in_folder(validate_new_texture_layers)),
+            ("procedural patterns", in_folder(validate_patterns)),
+            ("bumps and reflections", in_folder(validate_bumps_and_reflections)),
             ("unusual files", in_folder(validate_tolerance)),
             ("doubled polygons", in_folder(validate_doubled_polygons)),
             ("image search", in_folder(validate_image_search)),

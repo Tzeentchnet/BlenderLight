@@ -18,9 +18,10 @@ MIT license.
 
 Some later code is adapted from `nangtani/blender-import-lwo` 1.6.0, which is
 licensed under GNU GPL version 3 or later and is copyright (C) 2019-2026 Dave
-Keeshan: the image search, the image projections, the conversion of glossiness
-to roughness, and the checks for doubled polygons and mirrored normals. The
-source files that contain it say so.
+Keeshan: the image search, the image projections, the procedural textures, the
+reflections, the height of bumps, the conversion of glossiness to roughness, and
+the checks for doubled polygons and mirrored normals. The source files that
+contain it say so.
 
 Other external implementations listed in the
 [LightWave handler research](https://github.com/Tzeentchnet/BlenderLight/blob/main/docs/lightwave-handler-research.md)

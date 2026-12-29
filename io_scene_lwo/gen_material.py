@@ -19,14 +19,17 @@
 # Copyright (C) 2019-2026 Dave Keeshan
 # Copyright (C) 2026 Kenneth Peters
 #
-# The projections and get_roughness are adapted from gen_material.py in
-# nangtani/blender-import-lwo 1.6.0.
+# The projections, the height of bumps, the reflections, and get_roughness are
+# adapted from gen_material.py in nangtani/blender-import-lwo 1.6.0.
 
+import copy
 import math
 import os
 
 import bpy
 from mathutils import Euler, Matrix
+
+from .patterns import add_pattern, read_pattern
 
 # How each axis of a texture is made from the X, Y and Z of the object, by the
 # major axis of the texture. Blender's Y is LightWave's Z, and the reverse. The
@@ -73,6 +76,11 @@ _BLEND_TYPES = {
 # Cuts out the layer below it, which only shows where this one is white.
 _ALPHA = 5
 
+# How high the bumps are, as a part of the size of the texture. LightWave's own
+# height isn't known, these look right.
+_IMAGE_HEIGHT = 0.002
+_PATTERN_HEIGHT = 0.1
+
 
 class _material:
     __slots__ = (
@@ -80,11 +88,14 @@ class _material:
         "mat",
         "smooth",
         "angle",
+        "bumps",
     )
 
-    def __init__(self, surf, mat):
+    def __init__(self, surf, mat, bumps=()):
         self.name = surf.name
         self.mat = mat
+        # The Bump nodes whose height depends on the size of a UV map, by its name.
+        self.bumps = list(bumps)
         self.smooth = surf.smooth
         self.angle = surf.angle
 
@@ -136,12 +147,20 @@ def load_image(image_path, has_colors):
     return image
 
 
+def _get_pattern(texture):
+    if texture.type != "PROC":
+        return None
+    return read_pattern(texture.func, texture.parameters)
+
+
 def _is_projected(texture):
+    if texture.type != "IMAP":
+        return _get_pattern(texture) is not None
     return texture.image is not None and texture.projection in _PROJECTIONS
 
 
 def needs_positions(surf):
-    """Return whether an image is placed on the object without a UV map."""
+    """Return whether a texture is placed on the object without a UV map."""
     return any(
         texture.enab and _is_projected(texture)
         for textures in surf.textures.values()
@@ -158,27 +177,37 @@ class _MaterialBuilder:
         self.shader = shader
         self.use_positions = use_positions
         self.rows = []  # The nodes of each texture, only to place them
+        self.bumps = []  # The same as in _material
 
-    def _new(self, node_type, row=None):
+    def new(self, node_type, row=None):
         node = self.tree.nodes.new(node_type)
         if row is None:
             row = self.rows[-1]
         row.append(node)
         return node
 
-    def _math(self, operation, first, second):
-        node = self._new("ShaderNodeMath")
+    def math(self, operation, *values):
+        """Return the result of a Math node. The values are numbers or sockets."""
+        node = self.new("ShaderNodeMath")
         node.operation = operation
-        for socket, value in zip(node.inputs, (first, second)):
+        for socket, value in zip(node.inputs, values):
             if isinstance(value, float):
                 socket.default_value = value
             else:
                 self.tree.links.new(value, socket)
         return node.outputs[0]
 
+    def _multiply(self, first, second):
+        """Multiply numbers or sockets, without a node if it has no effect."""
+        if isinstance(first, float) and isinstance(second, float):
+            return first * second
+        if first == 1.0:
+            return second
+        return first if second == 1.0 else self.math("MULTIPLY", first, second)
+
     def _mix(self, blend_type, factor, below, above):
         """Return a color. The arguments are values, colors or sockets."""
-        node = self._new("ShaderNodeMix")
+        node = self.new("ShaderNodeMix")
         node.data_type = "RGBA"
         node.blend_type = blend_type
         colors = [socket for socket in node.inputs if socket.type == "RGBA"]
@@ -190,17 +219,17 @@ class _MaterialBuilder:
         return next(socket for socket in node.outputs if socket.type == "RGBA")
 
     def _place(self, texture):
-        """Add the nodes that project an image, and return its vector."""
+        """Add the nodes for the place of a texture, and return the vector."""
         if self.use_positions:
-            coordinates = self._new("ShaderNodeAttribute")
+            coordinates = self.new("ShaderNodeAttribute")
             coordinates.attribute_name = POSITION_ATTRIBUTE
             position = coordinates.outputs["Vector"]
         else:
-            position = self._new("ShaderNodeTexCoord").outputs["Object"]
+            position = self.new("ShaderNodeTexCoord").outputs["Object"]
 
         x, y, z = texture.center
         heading, pitch, bank = texture.rotation
-        place = self._new("ShaderNodeMapping")
+        place = self.new("ShaderNodeMapping")
         place.vector_type = "TEXTURE"
         place.inputs["Location"].default_value = (x, z, y)
         place.inputs["Rotation"].default_value = (
@@ -210,14 +239,18 @@ class _MaterialBuilder:
         x, y, z = (size or 1.0 for size in texture.size)
         place.inputs["Scale"].default_value = (x, z, y)
         self.tree.links.new(position, place.inputs["Vector"])
+        return place.outputs["Vector"]
 
+    def _project(self, texture):
+        """Add the nodes that project an image, and return its vector."""
+        vector = self._place(texture)
         # Blender's images start in a corner, LightWave's in the middle.
         turns = _PROJECTIONS[texture.projection][1]
         turn = turns[texture.axis if texture.axis in (0, 1, 2) else 2]
-        center = self._new("ShaderNodeMapping")
+        center = self.new("ShaderNodeMapping")
         center.inputs["Location"].default_value = (0.5, 0.5, 0.5)
         center.inputs["Rotation"].default_value = Matrix(turn).to_euler("XYZ")
-        self.tree.links.new(place.outputs["Vector"], center.inputs["Vector"])
+        self.tree.links.new(vector, center.inputs["Vector"])
         return center.outputs["Vector"]
 
     def _image(self, texture, has_colors):
@@ -226,24 +259,24 @@ class _MaterialBuilder:
         projection = "FLAT"
         if texture.projection in _PROJECTIONS:
             projection = _PROJECTIONS[texture.projection][0]
-            vector = self._place(texture)
+            vector = self._project(texture)
             width, height = texture.repeat
             if texture.projection == 1:
                 height = 1.0  # Only spheres have this.
             if texture.projection in _WRAP_GROUPS and (width, height) != (1.0, 1.0):
                 projection = "FLAT"
-                wrap = self._new("ShaderNodeGroup")
+                wrap = self.new("ShaderNodeGroup")
                 wrap.node_tree = _get_wrap_group(texture.projection)
                 wrap.inputs["Width"].default_value = width
                 wrap.inputs["Height"].default_value = height
                 self.tree.links.new(vector, wrap.inputs["Vector"])
                 vector = wrap.outputs["Vector"]
         elif texture.uvname:
-            uv_map = self._new("ShaderNodeUVMap")
+            uv_map = self.new("ShaderNodeUVMap")
             uv_map.uv_map = texture.uvname
             vector = uv_map.outputs["UV"]
 
-        node = self._new("ShaderNodeTexImage")
+        node = self.new("ShaderNodeTexImage")
         node.image = load_image(texture.image, has_colors)
         node.label = f"{texture.channel}: {os.path.basename(texture.image)}"
         node.projection = projection
@@ -253,47 +286,72 @@ class _MaterialBuilder:
 
         color = node.outputs["Color"]
         if texture.nega:
-            invert = self._new("ShaderNodeInvert")
+            invert = self.new("ShaderNodeInvert")
             self.tree.links.new(color, invert.inputs["Color"])
             color = invert.outputs["Color"]
         return color
 
+    def _pattern(self, texture):
+        """Add a procedural texture, and return how much it shows."""
+        pattern = _get_pattern(texture)
+        if pattern.name == "Value":  # It is the same everywhere.
+            return 0.0 if texture.nega else 1.0
+        x, y, z = (size or 1.0 for size in texture.size)
+        axis = {0: 0, 1: 2}.get(texture.axis, 1)
+        value = add_pattern(self, pattern, self._place(texture), (x, z, y), axis)
+        return self.math("SUBTRACT", 1.0, value) if texture.nega else value
+
+    def _mask(self, texture):
+        """Add an alpha layer, and return how much of the layer below it shows."""
+        if texture.type == "IMAP":
+            return self._image(texture, False)
+        return self._multiply(self._pattern(texture), _clamp(sum(texture.value) / 3.0))
+
     def _is_supported(self, texture):
-        known = texture.projection in _PROJECTIONS or texture.projection == _UV_PROJECTION
-        if not known or not (
-            texture.opactype in _BLEND_TYPES or texture.opactype == _ALPHA
-        ):
+        if texture.type == "IMAP":
+            if texture.image is None:
+                return False
             name = os.path.basename(texture.image)
-            print(f"WARNING: {self.surf.name}: {name} can't be placed, it is left out")
+            known = texture.projection in (*_PROJECTIONS, _UV_PROJECTION)
+        else:
+            name = f"{texture.func or texture.type} texture"
+            known = _get_pattern(texture) is not None
+        if not known or texture.opactype not in (*_BLEND_TYPES, _ALPHA):
+            print(f"WARNING: {self.surf.name}: {name} is left out")
             return False
         return True
 
-    def layers(self, channel, base, has_colors=False):
-        """Stack the images of a channel on a base color.
-
-        Return the color, or None if the channel has no images. The alpha of an
-        image isn't used, it doesn't make a surface transparent in LightWave.
-        """
+    def get_textures(self, channel):
+        """Return the textures of a channel that can be used, the lowest first."""
         textures = [
             texture
             for texture in self.surf.textures.get(channel, ())
-            if texture.enab and texture.image and self._is_supported(texture)
+            if texture.enab and self._is_supported(texture)
         ]
-        textures.sort(key=lambda texture: texture.ordinal)
+        return sorted(textures, key=lambda texture: texture.ordinal)
 
+    def stack(self, textures, base, has_colors=False):
+        """Stack textures on a base color, and return the color.
+
+        Return None if there are no textures. The alpha of an image isn't used, it
+        doesn't make a surface transparent in LightWave.
+        """
         result = None
         for index, texture in enumerate(textures):
             if texture.opactype == _ALPHA:
                 continue  # Used by the layer below it.
             self.rows.append([])
-            color = self._image(texture, has_colors)
             factor = _clamp(texture.opac)
+            if texture.type == "IMAP":
+                color = self._image(texture, has_colors)
+            else:
+                color = (*texture.value, 1.0)
+                factor = self._multiply(self._pattern(texture), factor)
             if index + 1 < len(textures) and textures[index + 1].opactype == _ALPHA:
                 self.rows.append([])
-                mask = self._image(textures[index + 1], False)
-                factor = self._math("MULTIPLY", mask, factor)
+                factor = self._multiply(self._mask(textures[index + 1]), factor)
             blend_type = _BLEND_TYPES[texture.opactype]
-            if blend_type == "MIX" and factor == 1.0:
+            if texture.type == "IMAP" and blend_type == "MIX" and factor == 1.0:
                 result = color
             else:
                 below = base if result is None else result
@@ -301,9 +359,92 @@ class _MaterialBuilder:
         return result
 
     def values(self, channel, base):
-        """Stack the images of a channel that has values instead of colors."""
+        """Stack the textures of a channel that has values instead of colors."""
         base = 0.0 if base is None else base
-        return self.layers(channel, (base, base, base, 1.0))
+        return self.stack(self.get_textures(channel), (base, base, base, 1.0))
+
+    def add_bumps(self):
+        """Add the bumps of the surface, and return the normal or None.
+
+        The images share one Bump node. Each pattern has its own, because its height
+        depends on its size.
+        """
+        images = []
+        groups = [images]
+        group = images
+        for texture in self.get_textures("BUMP"):
+            if texture.opactype != _ALPHA:
+                group = images
+                if texture.type != "IMAP":
+                    groups.append(group := [])
+            group.append(texture)
+
+        normal = None
+        for group in groups:
+            top = next((t for t in reversed(group) if t.opactype != _ALPHA), None)
+            if top is None:
+                continue
+            height = self.surf.bump * _IMAGE_HEIGHT
+            amplitude = top.amplitude
+            if top.type != "IMAP":
+                height = self.surf.bump * _PATTERN_HEIGHT
+                amplitude = top.value[0] if amplitude is None else amplitude
+                group[0] = copy.copy(top)
+                group[0].value = (1.0, 1.0, 1.0)
+            height *= 1.0 if amplitude is None else amplitude
+
+            values = self.stack(group, (0.0, 0.0, 0.0, 1.0))
+            bump = self.new("ShaderNodeBump")
+            if _is_projected(top):
+                height *= max(abs(size) for size in top.size) or 1.0
+            else:
+                self.bumps.append((bump, top.uvname))
+            bump.invert = height < 0.0
+            bump.inputs["Strength"].default_value = 1.0
+            bump.inputs["Distance"].default_value = abs(height)
+            self.tree.links.new(values, bump.inputs["Height"])
+            if normal is not None:
+                self.tree.links.new(normal, bump.inputs["Normal"])
+            normal = bump.outputs["Normal"]
+        return normal
+
+    def add_reflection(self, normal, output):
+        """Add the reflection of the surface on top of its shader.
+
+        In LightWave it is equally strong from every side, and doesn't have the
+        color of the surface. No input of the shader does that. If the surface has
+        a reflection image, that is reflected instead of the other objects.
+        """
+        strength = _clamp(self.surf.refl)
+        values = self.values("REFL", strength)
+        if values is None and strength == 0.0:
+            return
+        self.rows.append([])
+        if self.surf.refl_image is not None:
+            around = self.new("ShaderNodeTexCoord")
+            image = self.new("ShaderNodeTexEnvironment")
+            image.image = load_image(self.surf.refl_image, True)
+            self.tree.links.new(around.outputs["Reflection"], image.inputs["Vector"])
+            reflection = self.new("ShaderNodeEmission")
+            self.tree.links.new(image.outputs["Color"], reflection.inputs["Color"])
+            socket = reflection.inputs["Strength"]
+            socket.default_value = strength
+        else:
+            reflection = self.new("ShaderNodeBsdfAnisotropic")
+            reflection.inputs["Roughness"].default_value = _clamp(self.surf.rblr)
+            if normal is not None:
+                self.tree.links.new(normal, reflection.inputs["Normal"])
+            socket = reflection.inputs["Color"]
+            socket.default_value = (strength, strength, strength, 1.0)
+        if values is not None:
+            self.tree.links.new(values, socket)
+
+        both = self.tree.nodes.new("ShaderNodeAddShader")
+        both.location = output.location
+        output.location.x += 200
+        self.tree.links.new(self.shader.outputs["BSDF"], both.inputs[0])
+        self.tree.links.new(reflection.outputs[0], both.inputs[1])
+        self.tree.links.new(both.outputs[0], output.inputs["Surface"])
 
     def link(self, output, name):
         self.tree.links.new(output, self.shader.inputs[name])
@@ -387,7 +528,7 @@ def _find_node(tree, node_type, new_type):
 def lwo2cycles(surf, use_positions=False):
     """Convert a surface to a material.
 
-    With use_positions, projected images use POSITION_ATTRIBUTE of the mesh
+    With use_positions, projected textures use POSITION_ATTRIBUTE of the mesh
     instead of the coordinates of the object.
     """
     mat = bpy.data.materials.new(surf.name)
@@ -408,8 +549,6 @@ def lwo2cycles(surf, use_positions=False):
     _set_input(shader, "Roughness", _clamp(roughness))
     _set_input(shader, "Alpha", alpha)
     _set_input(shader, "Specular IOR Level", _clamp(surf.spec))
-    _set_input(shader, "Coat Weight", _clamp(surf.refl))
-    _set_input(shader, "Coat Roughness", _clamp(surf.rblr))
     _set_input(shader, "Emission Color", (*color, 1.0))
     _set_input(shader, "Emission Strength", max(0.0, surf.lumi))
     # LightWave's default of 1 only means that light isn't bent. In Blender it
@@ -421,7 +560,7 @@ def lwo2cycles(surf, use_positions=False):
 
     builder = _MaterialBuilder(surf, tree, shader, use_positions)
 
-    base = builder.layers("COLR", (*color, 1.0), has_colors=True)
+    base = builder.stack(builder.get_textures("COLR"), (*color, 1.0), has_colors=True)
     diffuse_values = builder.values("DIFF", diffuse)
     if base is not None:
         # The light that a surface gives has the same color.
@@ -437,7 +576,6 @@ def lwo2cycles(surf, use_positions=False):
     for channel, value, name in (
         ("LUMI", surf.lumi, "Emission Strength"),
         ("SPEC", surf.spec, "Specular IOR Level"),
-        ("REFL", surf.refl, "Coat Weight"),
     ):
         values = builder.values(channel, value)
         if values is not None:
@@ -445,19 +583,17 @@ def lwo2cycles(surf, use_positions=False):
 
     glossiness = builder.values("GLOS", surf.glos)
     if glossiness is not None:  # The same as get_roughness
-        power = builder._math("POWER", 2**-2.5, glossiness)
-        builder.link(builder._math("MULTIPLY", power, 2**-0.25), "Roughness")
+        power = builder.math("POWER", 2**-2.5, glossiness)
+        builder.link(builder.math("MULTIPLY", power, 2**-0.25), "Roughness")
 
     transparency = builder.values("TRAN", surf.tran)
     if transparency is not None:
-        builder.link(builder._math("SUBTRACT", 1.0, transparency), "Alpha")
+        builder.link(builder.math("SUBTRACT", 1.0, transparency), "Alpha")
 
-    height = builder.values("BUMP", 0.0)
-    if height is not None:
-        bump = builder._new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = _clamp(surf.bump)
-        tree.links.new(height, bump.inputs["Height"])
-        builder.link(bump.outputs["Normal"], "Normal")
+    normal = builder.add_bumps()
+    if normal is not None:
+        builder.link(normal, "Normal")
+    builder.add_reflection(normal, output)
 
     builder.arrange()
-    return _material(surf, mat)
+    return _material(surf, mat, builder.bumps)

@@ -97,6 +97,14 @@ def texture(channel, clip, *blocks, ordinal=b"\x80", opacity=1.0, blend=0, kind=
     return block(b"BLOK", content)
 
 
+def procedural(channel, name, parameters, value, *blocks, size=(1, 1, 1), **options):
+    """Write a texture layer with a function. The parameters are bytes."""
+    place = block(b"TMAP", block(b"SIZE", floats(*size) + shorts(0)))
+    function = block(b"FUNC", string(name) + parameters)
+    blocks = (place, block(b"VALU", floats(*value)), function, *blocks)
+    return texture(channel, 0, *blocks, kind=b"PROC", **options)
+
+
 def form(kind, *blocks):
     """Write a form, LWO3 files keep almost everything in these."""
     return chunk(b"FORM", kind + b"".join(blocks))

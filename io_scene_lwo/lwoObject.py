@@ -119,6 +119,9 @@ class _obj_surf(_lwo_base):
         "lumi",
         "spec",
         "refl",
+        "refl_mode",
+        "refl_clip",
+        "refl_image",
         "rblr",
         "tran",
         "rind",
@@ -143,6 +146,9 @@ class _obj_surf(_lwo_base):
         self.lumi = 0.0  # Luminosity
         self.spec = 0.0  # Specular
         self.refl = 0.0  # Reflectivity
+        self.refl_mode = 0  # What is reflected, 2 and 3 are the image
+        self.refl_clip = 0
+        self.refl_image = None
         self.rblr = 0.0  # Reflection Bluring
         self.tran = 0.0  # Transparency (the opposite of Blender's Alpha value)
         self.rind = 1.0  # RT Transparency IOR
@@ -203,6 +209,9 @@ class _surf_texture(_lwo_base):
         "channel",
         "type",
         "func",
+        "parameters",
+        "value",
+        "amplitude",
         "image",
         "nega",
     )
@@ -224,7 +233,12 @@ class _surf_texture(_lwo_base):
         self.uvname = ""
         self.channel = "COLR"
         self.type = "IMAP"
+        # These are for procedural textures. The parameters are bytes, or the numbers
+        # of an LWOB texture by block name. The value is always a color.
         self.func = None
+        self.parameters = b""
+        self.value = (0.0, 0.0, 0.0)
+        self.amplitude = None  # How high the bumps are
         self.image = None
         self.nega = None
 
@@ -858,19 +872,35 @@ def _read_lwo3_layer_blocks(data):
     return blocks
 
 
+def _read_texture_value(data):
+    """Return the color of a procedural texture, which can also be one value."""
+    if len(data) >= 12:
+        return struct.unpack(">fff", data[:12])
+    return struct.unpack(">f", data[:4]) * 3 if len(data) >= 4 else (0.0, 0.0, 0.0)
+
+
 def _read_lwo3_texture(layer_data, channel):
     """Read one texture layer, a BLOK. Return None if it has no image."""
     blocks = _read_lwo3_layer_blocks(layer_data)
-    if b"IMAP" not in blocks:
-        return None  # A procedural or a gradient
-
-    texture = _surf_texture()
-    texture.channel = channel
-    texture.clipid, _ = read_vx(blocks.get(b"IMAG", b"\0\0"))
-    if texture.clipid == 0:
+    kind = next((k for k in (b"IMAP", b"PROC", b"GRAD", b"SHDR") if k in blocks), None)
+    if kind is None:
         return None
 
-    header = _read_lwo3_layer_blocks(blocks[b"IMAP"])
+    texture = _surf_texture()
+    texture.type = kind.decode("ascii")
+    texture.channel = channel
+    if kind == b"IMAP":
+        texture.clipid, _ = read_vx(blocks.get(b"IMAG", b"\0\0"))
+        if texture.clipid == 0:
+            return None
+    if blocks.get(b"FUNC"):
+        texture.func, name_len = read_lwostring(blocks[b"FUNC"])
+        texture.parameters = blocks[b"FUNC"][name_len:]
+    texture.value = _read_texture_value(blocks.get(b"VALU", b""))
+    if len(blocks.get(b"TAMP", b"")) >= 4:
+        (texture.amplitude,) = struct.unpack(">f", blocks[b"TAMP"][:4])
+
+    header = _read_lwo3_layer_blocks(blocks[kind])
     texture.ordinal = header.get(b"    ", b"").split(b"\0")[0]
     if len(header.get(b"OPAC", b"")) >= 6:
         texture.opactype, texture.opac = struct.unpack(">Hf", header[b"OPAC"][:6])
@@ -1057,7 +1087,12 @@ def read_texture(block_data):
         elif name == b"VMAP":
             texture.uvname, _ = read_lwostring(data)
         elif name == b"FUNC":  # This is the procedural
-            texture.func, _ = read_lwostring(data)
+            texture.func, name_len = read_lwostring(data)
+            texture.parameters = data[name_len:]
+        elif name == b"VALU":
+            texture.value = _read_texture_value(data)
+        elif name == b"TAMP":
+            (texture.amplitude,) = struct.unpack(">f", data[:4])
         elif name == b"WRAP":
             (texture.wrap,) = struct.unpack(">H", data[:2])
         elif name == b"WRPW":
@@ -1160,9 +1195,9 @@ def read_surf(surf_bytes, lwo):
         elif subchunk_name == b"SIDE":
             pass
         elif subchunk_name == b"RFOP":
-            pass
+            (surf.refl_mode,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
         elif subchunk_name == b"RIMG":
-            pass
+            surf.refl_clip, _ = read_vx(surf_bytes[offset : offset + subchunk_len])
         elif subchunk_name == b"TROP":
             pass
         elif subchunk_name == b"ALPH":
@@ -1214,10 +1249,20 @@ def _read_lwob_texture_block(texture, name, data):
         (texture.opac,) = struct.unpack(">f", data[:4])
     elif name == b"TWRP":
         (texture.wrap,) = struct.unpack(">H", data[:2])
-    elif name == b"TFP0":
-        texture.repeat = (struct.unpack(">f", data[:4])[0] or 1.0, texture.repeat[1])
-    elif name == b"TFP1":
-        texture.repeat = (texture.repeat[0], struct.unpack(">f", data[:4])[0] or 1.0)
+    elif name == b"TCLR":
+        texture.value = tuple(value / 255.0 for value in data[:3])
+    elif name == b"TVAL":
+        texture.value = (struct.unpack(">h", data[:2])[0] / 256.0,) * 3
+    elif name == b"TAMP":
+        (texture.amplitude,) = struct.unpack(">f", data[:4])
+    elif name[:3] == b"TFP":
+        (texture.parameters[name],) = struct.unpack(">f", data[:4])
+        # An image uses these for how often it goes around the object.
+        texture.repeat = tuple(
+            texture.parameters.get(block) or 1.0 for block in (b"TFP0", b"TFP1")
+        )
+    elif name[:3] == b"TIP":
+        (texture.parameters[name],) = struct.unpack(">h", data[:2])
     else:
         return False
     return True
@@ -1284,11 +1329,15 @@ def read_surf_5(surf_bytes, lwo, dirpath=None):
             texture = _surf_texture()
             texture.channel = _LWOB_CHANNELS[subchunk_name]
             texture.func, _ = read_lwostring(surf_bytes[offset:])
+            texture.parameters = {}
             texture.projection = _LWOB_PROJECTIONS.get(texture.func, 0)
+            if not texture.func.endswith("Image Map"):
+                texture.type = "PROC"
+                surf.textures.setdefault(texture.channel, []).append(texture)
 
         elif subchunk_name == b"TIMG":
             path, _ = read_lwostring(surf_bytes[offset:])
-            if texture is not None and path != "(none)":
+            if texture is not None and texture.type == "IMAP" and path != "(none)":
                 texture.clipid = len(lwo.clips) + 1
                 lwo.clips[texture.clipid] = path
                 surf.textures.setdefault(texture.channel, []).append(texture)
@@ -1310,7 +1359,12 @@ def read_surf_5(surf_bytes, lwo, dirpath=None):
         elif subchunk_name == b"VTRN":
             pass  # SKIPPING
         elif subchunk_name == b"RFLT":
-            pass  # SKIPPING
+            (surf.refl_mode,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
+        elif subchunk_name == b"RIMG":
+            path, _ = read_lwostring(surf_bytes[offset:])
+            if path not in ("", "(none)"):
+                surf.refl_clip = len(lwo.clips) + 1
+                lwo.clips[surf.refl_clip] = path
         elif subchunk_name == b"ALPH":
             pass  # SKIPPING
         else:
@@ -1414,6 +1468,8 @@ class lwoObject:
         print(f"Validating LWO: {self.filename}")
         for surf_key in self.surfs:
             surf_data = self.surfs[surf_key]
+            if surf_data.refl_mode in (2, 3):
+                surf_data.refl_image = self.ch.images.get(surf_data.refl_clip)
             for textures_type in surf_data.textures.keys():
                 for texture in surf_data.textures[textures_type]:
                     if texture.type != "IMAP":

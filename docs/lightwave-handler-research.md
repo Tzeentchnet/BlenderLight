@@ -20,8 +20,11 @@ started from.
 | Planar, cylindrical, spherical, and cubic projections | Adapted |
 | Glossiness to roughness | Adapted |
 | Doubled polygons and mirrored Modo normals | Adapted |
+| Procedural textures | Adapted |
+| Reflections and reflection images | Adapted, without the seam angle of the image |
+| Height of bumps from the size of the texture | Adapted |
 | Import of several files | Own implementation |
-| Procedural textures | Not included |
+| Large faces around holes | Own implementation, a bent polygon keeps its shape |
 | LWO2 and LWO3 node connections | Not included |
 | IFF/ILBM images | Not included |
 | Scene (`.lws`) import | Not included |
@@ -65,13 +68,17 @@ started from.
 6. LightWave shows only the front of a polygon, so objects often have a second
    polygon for the back. BlenderLight leaves out the ones that look the same.
 7. The alpha of an image doesn't make a LightWave surface transparent.
+8. A LightWave reflection is equally strong from every side and doesn't have the
+   color of the surface, so it is a shader of its own next to the Principled BSDF.
+9. The fixtures use Fractal Noise 69 times, and one plugin that isn't translated.
+   The other patterns are only tested with objects that the validator writes.
 
 ## Coverage priorities
 
 1. Translate LWO3 node connections, starting with an Image node that is connected
    to the material. No fixture has one yet, so this needs a sample file first.
-2. Add procedural textures, gradients, and envelopes. Upstream has
-   procedurals, and gradients that recolor an image.
+2. Add gradients and envelopes. Upstream has gradients that recolor an image. The
+   two fixtures with a gradient node have nothing connected to its input.
 3. Extend polygon-tag handling for parts and selection sets.
 4. Evaluate LightWave scene (`.lws`) import and object export separately from
    object import. Upstream has both.

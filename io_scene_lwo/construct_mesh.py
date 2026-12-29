@@ -20,8 +20,10 @@
 # Copyright (C) 2026 Kenneth Peters
 #
 # The checks for doubled polygons and mirrored normals are adapted from
-# construct_mesh.py in nangtani/blender-import-lwo 1.6.0.
+# construct_mesh.py in nangtani/blender-import-lwo 1.6.0, and the size of images on
+# the mesh from gen_material.py.
 
+import math
 from itertools import chain
 
 import bpy
@@ -38,6 +40,8 @@ from .lwoObject import _obj_surf
 
 # Blender doesn't have more in a mesh.
 _MAX_UV_MAPS = 8
+# The cosine of the largest angle between triangles that are in one plane
+_SAME_PLANE = 0.9995
 
 
 def _newell_normal(points):
@@ -46,6 +50,49 @@ def _newell_normal(points):
     for index, point in enumerate(points):
         normal += points[index - 1].cross(point)
     return normal
+
+
+def _join_triangles(normals):
+    """Join the triangles of one polygon, given with their area-weighted normals.
+
+    No face visits a point twice, so there are at least two around a hole. Only
+    triangles in one plane are joined, Blender could fold a bent face elsewhere.
+    """
+    # The direction of a tiny triangle isn't exact, so start with the large ones.
+    triangles = sorted(normals, key=lambda triangle: -normals[triangle].length)
+    # A neighbor has the same edge in the other direction.
+    neighbors = {}
+    for triangle in triangles:
+        for index, point_id in enumerate(triangle):
+            neighbors[triangle[index - 1], point_id] = (triangle, triangle[index - 2])
+
+    faces = []
+    used = set()
+    for triangle in triangles:
+        if triangle in used:
+            continue
+        used.add(triangle)
+        direction = normals[triangle].normalized()
+        first, second, third = triangle
+        following = {first: second, second: third, third: first}
+        edges = list(following.items())
+        while edges:
+            start, end = edges.pop()
+            neighbor, corner = neighbors.get((end, start), (None, None))
+            if neighbor is None or neighbor in used or corner in following:
+                continue
+            normal = normals[neighbor]
+            if normal.dot(direction) < _SAME_PLANE * normal.length:
+                continue
+            used.add(neighbor)
+            following[start] = corner
+            following[corner] = end
+            edges += ((start, corner), (corner, end))
+        face = [first]
+        while following[face[-1]] != first:
+            face.append(following[face[-1]])
+        faces.append(face)
+    return faces
 
 
 def _split_polygon(coordinates, polygon):
@@ -66,15 +113,17 @@ def _split_polygon(coordinates, polygon):
 
     points = [mathutils.Vector(coordinates[point_id].tolist()) for point_id in outline]
     normal = _newell_normal(points)
-    faces = []
+    normals = {}
     for triangle in ngon_tessellate(points, list(range(len(points))), debug_print=False):
         face = [outline[index] for index in triangle]
         if len(set(face)) < 3:
             continue
-        if _newell_normal([points[index] for index in triangle]).dot(normal) < 0.0:
+        face_normal = _newell_normal([points[index] for index in triangle])
+        if face_normal.dot(normal) < 0.0:
             face.reverse()
-        faces.append(face)
-    return faces
+            face_normal.negate()
+        normals[tuple(face)] = face_normal
+    return _join_triangles(normals)
 
 
 def _polygon_loops(source_polygon_id, polygon_remap, loop_starts, polygon_sizes):
@@ -464,6 +513,44 @@ def _set_uv_layers(
         uv_layer.uv.foreach_set("vector", loop_uvs.ravel())
 
 
+def _scale_bumps(mesh, lwo, polygon_sizes, loop_starts):
+    """Set the height of the bumps that a UV map places on the mesh.
+
+    It depends on the size that the image has there. If more than one mesh has the
+    material, the first one with the UV map is used.
+    """
+    materials = {material.mat: material for material in lwo.materials.values()}
+    for slot, mat in enumerate(mesh.materials):
+        material = materials.get(mat)
+        if material is None or not material.bumps:
+            continue
+        indices = np.empty(len(mesh.polygons), dtype=np.int32)
+        areas = np.empty(len(mesh.polygons), dtype=np.float32)
+        mesh.polygons.foreach_get("material_index", indices)
+        mesh.polygons.foreach_get("area", areas)
+        used = np.repeat(indices == slot, polygon_sizes)
+        # The corner after each one, around its polygon
+        following = np.arange(len(mesh.loops)) + 1
+        following[loop_starts + polygon_sizes - 1] = loop_starts
+        remaining = []
+        for bump, name in material.bumps:
+            layer = mesh.uv_layers.get(name) if name else mesh.uv_layers.active
+            uv_area = 0.0
+            if layer is not None:
+                uvs = np.empty((len(mesh.loops), 2), dtype=np.float32)
+                layer.uv.foreach_get("vector", uvs.ravel())
+                after = uvs[following]
+                crosses = uvs[:, 0] * after[:, 1] - uvs[:, 1] * after[:, 0]
+                crosses[~used] = 0.0
+                uv_area = float(np.abs(np.add.reduceat(crosses, loop_starts)).sum()) / 2.0
+            area = float(areas[indices == slot].sum())
+            if uv_area > 0.0 and area > 0.0:
+                bump.inputs["Distance"].default_value *= math.sqrt(area / uv_area)
+            else:
+                remaining.append((bump, name))
+        material.bumps = remaining
+
+
 def _normalize(vectors):
     lengths = np.linalg.norm(vectors, axis=1)
     nonzero = lengths > 0.0
@@ -748,6 +835,7 @@ def _build_objects(lwo, ch):
             polygon_sizes,
             polygon_remap,
         )
+        _scale_bumps(me, lwo, polygon_sizes, loop_starts)
         _set_color_attributes(
             me,
             layer_data,

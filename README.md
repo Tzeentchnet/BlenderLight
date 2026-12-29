@@ -18,6 +18,9 @@ the commonly used geometry and material portions of LWO3.
 - LWO3 standard-node values and their image layers
 - Image layers with opacity, blend modes, and alpha layers, placed by UV map or
   by planar, cylindrical, spherical, or cubic projection
+- Procedural textures: Fractal Noise, Fractal Bumps, Turbulence, Crumple, Crust,
+  Grid, Wood, and Value
+- Reflections, also of a reflection image, and bumps that fit the texture's size
 - Images found by name in the folders around the object, also when the file has
   the path of another computer
 - Point and discontinuous UV maps
@@ -90,11 +93,13 @@ The same validation runs in GitHub Actions on Windows and Linux.
 ## Current limitations
 
 - LightWave scene (`.lws`) files are not imported.
-- Envelopes, procedural textures, and gradients are left out.
+- Envelopes, gradients, shader plugins, and other procedural textures are left
+  out. Blender's noise has the same size and detail as LightWave's, but not the
+  same shapes.
 - LWO3 materials are read from the material node and the image layers in it.
   Other nodes, such as an Image node connected to the material, are not
   translated.
-- Reflection is approximated with the Coat of the Principled BSDF.
+- The contrast of noise and the height of bumps are estimates.
 
 ## Credits and license
 
