@@ -155,5 +155,9 @@ def old_polygons(faces, kind=b"POLS"):
     return chunk(kind, data)
 
 
+def old_layer(number, active=True, name="noname"):
+    return chunk(b"LAYR", shorts(number, active) + string(name))
+
+
 def old_surface(name, *blocks):
     return chunk(b"SURF", string(name) + b"".join(blocks))

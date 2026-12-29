@@ -743,7 +743,22 @@ def build_objects(lwo, ch):
         raise
 
 
+def _hide_layers(objects, layers):
+    """Hide the objects of hidden layers, and make the last of the others active."""
+    shown = [ob for ob, layer in zip(objects, layers) if not layer.hidden]
+    if len(shown) == len(objects):
+        return
+
+    bpy.context.view_layer.objects.active = shown[-1]
+    for ob, layer in zip(objects, layers):
+        if layer.hidden:
+            ob.select_set(state=False)
+            ob.hide_set(True)
+            ob.hide_render = True
+
+
 def _build_objects(lwo, ch):
+    objects = []  # That of each layer.
     ob_dict = {}  # Used for the parenting setup.
     # The origin of an object is the pivot of its layer, but the place of a
     # projected image doesn't depend on that.
@@ -796,6 +811,7 @@ def _build_objects(lwo, ch):
         ob.select_set(state=True)
 
         pivot = mathutils.Vector(layer_data.pivot)
+        objects.append(ob)
         ob_dict[layer_data.index] = [ob, layer_data.parent_index, pivot]
 
         # Move the object so the pivot is in the right place.
@@ -899,6 +915,7 @@ def _build_objects(lwo, ch):
         elif len(ob_dict.keys()) > 1:
             ob_dict[ob_key][0].parent = empty
 
+    _hide_layers(objects, lwo.layers)
     bpy.context.view_layer.update()
 
     print("Done Importing LWO File")

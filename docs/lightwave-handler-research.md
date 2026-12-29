@@ -35,6 +35,7 @@ started from.
 | Reference | Coverage and useful details | License/status |
 |---|---|---|
 | [LightWave SDK file formats](https://docs.lightwave3d.com/2025/sdk-file-formats.html) and [object format overview](https://docs.lightwave3d.com/2026/lightwave-object-format.html) | Authoritative EA-IFF basis, LWO2 specification, and LWO3's 32-bit nested `FORM` structure | Official documentation |
+| [LightWave 5 object format](https://www.oocities.org/tokyo/9996/fmtlwob.html), [older `LWOB` text](http://www.martinreddy.net/gfx/3d/LWOB.txt), and [`LWLO` text](http://www.martinreddy.net/gfx/3d/LWLO.txt) | The surface blocks, their default values, and the layers of objects from before LightWave 6 | Copies of NewTek's documents |
 | [Three.js LWOLoader](https://github.com/mrdoob/three.js/tree/dev/examples/jsm/loaders/lwo) | Separate LWO2/LWO3 parsers; nested forms, layers, UVs, morphs, clips, LWO3 node entries, and material conversion | MIT; loader deprecated since Three.js r185 but parser remains a valuable reference |
 | [Assimp LWO importer](https://github.com/assimp/assimp/tree/master/code/AssetLib/LWO) | Mature LWOB/LWO2 loader with LWO3 surface, clip, envelope, and nodal entry points; extensive public LWO fixture corpus | BSD 3-Clause-style Assimp license |
 | [K3D LightWave Object Viewer](https://www.kevs3d.co.uk/k3d2.html) | LightWave 4/5 and 6/7/8 multi-layer objects, core surface parameters, smoothing, and subpatch tessellation | LGPL-2.1; C# source released in 2005, predates LWO3 |
@@ -72,6 +73,19 @@ started from.
    color of the surface, so it is a shader of its own next to the Principled BSDF.
 9. The fixtures use Fractal Noise 69 times, and one plugin that isn't translated.
    The other patterns are only tested with objects that the validator writes.
+10. `LWOB` and `LWLO` surfaces have rules of their own. Smoothing is a flag, and
+    the angle is in the file without it too. The float blocks (`VDIF` and so on)
+    win over the integer ones, a missing value is zero, and the numbers of the
+    wrap modes differ from those of LWO2.
+11. The flag of an `LWLO` layer is set if the layer is active, and not if it is
+    in the background. It is the opposite of the hidden flag of LWO2. Background
+    layers are often older versions in the same place, so they are imported
+    hidden.
+12. A surface that has a name and nothing else gets LightWave's default gray, 200
+    of 255. Assimp uses the same.
+13. The rules for old files were also checked with layered LightWave 5 objects
+    that can't be shared. Apart from doubled polygons, every face, surface, and
+    layer of them is imported.
 
 ## Coverage priorities
 

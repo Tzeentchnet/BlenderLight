@@ -25,6 +25,9 @@ from io_scene_lwo import lwoObject  # noqa: E402
 from io_scene_lwo.find_files import ImageFinder  # noqa: E402
 import synthetic_lwo as lwo  # noqa: E402
 
+# The gray that LightWave gives to surfaces without a color.
+DEFAULT_COLOR = 0.78431
+
 
 def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -466,6 +469,129 @@ def validate_old_objects(folder):
     )
 
 
+def validate_old_surfaces(folder):
+    """The rules for surfaces that are different in LWOB files."""
+    write_image(folder, "old.png")
+    write_image(folder, "alpha.png")
+    angle = lwo.block(b"SMAN", lwo.floats(0.5))
+    planar = lwo.block(b"CTEX", lwo.string("Planar Image Map"))
+    image = lwo.block(b"TIMG", lwo.string("old.png"))
+    surfaces = {
+        "Flat": (lwo.block(b"FLAG", lwo.shorts(0)), angle),
+        "Smooth": (lwo.block(b"FLAG", lwo.shorts(4)), angle),
+        "No angle": (lwo.block(b"FLAG", lwo.shorts(4)),),
+        "No flags": (angle,),
+        "Luminous": (lwo.block(b"FLAG", lwo.shorts(1)),),
+        "Floats": (
+            lwo.block(b"VDIF", lwo.floats(0.3)),
+            lwo.block(b"DIFF", lwo.shorts(256)),
+            lwo.block(b"VSPC", lwo.floats(0.7)),
+        ),
+        "Masked": (
+            planar,
+            image,
+            lwo.block(b"TALP", lwo.string("alpha.png")),
+            lwo.block(b"TWRP", lwo.shorts(1, 1)),
+            lwo.block(b"TSIZ", lwo.floats(3, 3, 3)),
+        ),
+        "Repeated": (planar, image, lwo.block(b"TWRP", lwo.shorts(2, 2))),
+        "Old names": (
+            lwo.block(b"CTEX", lwo.string("Fractal Noise")),
+            lwo.block(b"TFRQ", lwo.shorts(6)),
+            lwo.block(b"TSP1", lwo.floats(0.75)),
+        ),
+    }
+    reset_importer()
+    path = lwo.write(
+        Path(folder, "surfaces.lwo"),
+        b"LWOB",
+        lwo.chunk(b"SRFS", b"".join(lwo.string(name) for name in surfaces)),
+        lwo.points(lwo.SQUARE * len(surfaces)),
+        lwo.old_polygons(
+            [(range(4 * i, 4 * i + 4), i + 1, ()) for i in range(len(surfaces))]
+        ),
+        *(lwo.old_surface(name, *blocks) for name, blocks in surfaces.items()),
+    )
+    parsed = lwoObject(str(path))
+    parsed.read(bpy.types.Scene.ch)
+    smooth = {name: surf.angle for name, surf in parsed.surfs.items() if surf.smooth}
+    expected = {"Smooth": 0.5, "No angle": math.radians(89.5), "No flags": 0.5}
+    require(smooth == expected, f"smooth LWOB surfaces are {smooth}")
+    require(parsed.surfs["Smooth"].diff == 0.0, "a missing value is not zero")
+    require(parsed.surfs["Luminous"].lumi == 1.0, "luminous flag is not used")
+    require(parsed.surfs["Smooth"].lumi == 0.0, "every LWOB surface is luminous")
+
+    result = bpy.ops.import_scene.lwo(filepath=str(path))
+    require(result == {"FINISHED"}, f"operator returned {result}")
+    materials = bpy.data.materials
+    inputs = shader_of(materials["Floats"]).inputs
+    color = inputs["Base Color"].default_value[:3]
+    require(close(color, (0.3 * DEFAULT_COLOR,) * 3), "float diffuse")
+    require(close(inputs["Specular IOR Level"].default_value, 0.7), "float specular")
+
+    for name, extension in (("Masked", "EXTEND"), ("Repeated", "REPEAT")):
+        nodes = materials[name].node_tree.nodes
+        images = [node for node in nodes if node.type == "TEX_IMAGE"]
+        wraps = {node.extension for node in images}
+        require(wraps == {extension}, f"{name} image has the wrap modes {wraps}")
+        names = {node.image.name for node in images}
+        wanted = {"old.png", "alpha.png"} if name == "Masked" else {"old.png"}
+        require(names == wanted, f"{name} surface has the images {names}")
+    require(used_mixes(materials["Masked"].node_tree.nodes), "alpha image is not used")
+
+    nodes = materials["Old names"].node_tree.nodes
+    (noise,) = [node for node in nodes if node.type == "TEX_NOISE"]
+    require(noise.inputs["Detail"].default_value == 5.0, "old name of the detail")
+    require(noise.inputs["Roughness"].default_value == 0.75, "old name of a parameter")
+
+
+def validate_old_layers(folder):
+    """LWLO files keep the layers that were in the background of the modeler."""
+
+    def write(name, *layers):
+        chunks = [lwo.chunk(b"SRFS", lwo.string("Default"))]
+        for layer in layers:
+            chunks += [layer, lwo.points(lwo.SQUARE)]
+            chunks.append(lwo.old_polygons([((0, 1, 2, 3), 1, ())]))
+        return lwo.write(Path(folder, name), b"LWLO", *chunks)
+
+    def hidden_layers(path, **options):
+        reset_importer()
+        result = bpy.ops.import_scene.lwo(filepath=str(path), **options)
+        require(result == {"FINISHED"}, f"operator returned {result}")
+        states = {}
+        for obj in bpy.data.objects:
+            if obj.type == "MESH":
+                states[obj.name] = obj.hide_get()
+                require(obj.hide_render == obj.hide_get(), "rendering is different")
+                require(obj.select_get() != obj.hide_get(), "wrong layers are selected")
+        return states
+
+    path = write(
+        "layers.lwo",
+        lwo.old_layer(3),
+        lwo.old_layer(1, False),
+        lwo.old_layer(2, False, "Old"),
+    )
+    expected = {"Layer 3": False, "Layer 1": True, "Old": True}
+    states = hidden_layers(path)
+    require(states == expected, f"hidden LWLO layers are {states}")
+    active = bpy.context.view_layer.objects.active
+    require(active.name == "Layer 3", f"active object is {active.name}")
+    # The surface has a name and nothing else.
+    color = shader_of(active.data.materials["Default"]).inputs["Base Color"]
+    require(close(color.default_value[:3], (DEFAULT_COLOR,) * 3), "color is not the default")
+
+    states = hidden_layers(path, LOAD_HIDDEN=True)
+    require(states == dict.fromkeys(expected, False), "background layers don't show")
+
+    # Something has to show, also if the layer in the foreground is empty.
+    empty = lwo.old_layer(3)
+    path = write("empty.lwo", empty + lwo.old_layer(1, False), lwo.old_layer(2, False))
+    states = hidden_layers(path)
+    require(not any(states.values()), "every layer is hidden")
+
+
 def validate_smoothing(folder):
     def sharp_edges(angle):
         obj = import_synthetic(
@@ -559,7 +685,8 @@ def validate_materials(folder):
     require(names[3] not in names[:3], "a face without a surface shares a material")
 
     glass = shader_of(mesh.materials["Glass"]).inputs
-    require(close(glass["Base Color"].default_value, (0.25, 0.25, 0.25, 1)), "diffuse")
+    color = glass["Base Color"].default_value[:3]
+    require(close(color, (0.25 * DEFAULT_COLOR,) * 3), "diffuse")
     require(close(glass["Alpha"].default_value, 0.5), "transparency")
     require(glass["Transmission Weight"].default_value == 0.0, "transparent twice")
     require(glass["IOR"].default_value > 1.0, "refraction index removes highlights")
@@ -743,6 +870,8 @@ def main():
             ("missing image prompt", validate_missing_image_prompt),
             ("mirrored normals", validate_mirrored_normals),
             ("LWOB objects", in_folder(validate_old_objects)),
+            ("LWOB surfaces", in_folder(validate_old_surfaces)),
+            ("LWLO layers", in_folder(validate_old_layers)),
             ("smoothing angle", in_folder(validate_smoothing)),
             ("point and corner maps", in_folder(validate_point_and_corner_maps)),
             ("material values and images", in_folder(validate_materials)),

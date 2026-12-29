@@ -18,6 +18,7 @@
 
 # Copyright (C) 2026 Kenneth Peters
 
+import copy
 import math
 import os
 import struct
@@ -78,6 +79,7 @@ class _obj_layer(_lwo_base):
         "edge_weights",
         "surf_tags",
         "has_subds",
+        "hidden",
     )
 
     def __init__(self):
@@ -100,6 +102,7 @@ class _obj_layer(_lwo_base):
         self.edge_weights = {}
         self.surf_tags = {}
         self.has_subds = False
+        self.hidden = False  # Built, but not shown
 
 
 def _first_layer():
@@ -141,7 +144,7 @@ class _obj_surf(_lwo_base):
     def __init__(self):
         self.name = "Default"
         self.source_name = ""
-        self.colr = [1.0, 1.0, 1.0]
+        self.colr = [0.78431, 0.78431, 0.78431]  # What LightWave starts with
         self.diff = 1.0  # Diffuse
         self.lumi = 0.0  # Luminosity
         self.spec = 0.0  # Specular
@@ -336,11 +339,14 @@ def read_layr(layr_bytes, object_layers, load_hidden):
     return True
 
 
-def read_layr_5(layr_bytes, object_layers):
+def read_layr_5(layr_bytes, object_layers, load_hidden):
     """Read the object's layer data."""
-    # XXX: Need to check what these two exactly mean for a LWOB/LWLO file.
     new_layr = _obj_layer()
+    # The number is that of the layer's button in Modeler. The flag is set for the
+    # layers that were in the foreground when the file was saved, not for hidden
+    # ones as in a LWO2 file.
     new_layr.index, flags = struct.unpack(">HH", layr_bytes[0:4])
+    new_layr.hidden = not flags & 1 and not load_hidden
 
     print("Reading Object Layer")
     offset = 4
@@ -1233,6 +1239,20 @@ _LWOB_PROJECTIONS = {
     "Spherical Image Map": 2,
     "Cubic Image Map": 3,
 }
+# LWOB files have the wrap modes black, clamp, repeat and mirror. These are the
+# numbers that LWO2 has for them.
+_LWOB_WRAPS = {0: 0, 1: 3, 2: 1, 3: 2}
+# Each value has an integer block and a float block, which is the exact one.
+_LWOB_VALUES = {
+    b"LUMI": (b"VLUM", "lumi"),
+    b"DIFF": (b"VDIF", "diff"),
+    b"SPEC": (b"VSPC", "spec"),
+    b"REFL": (b"VRFL", "refl"),
+    b"TRAN": (b"VTRN", "tran"),
+}
+_LWOB_FLOATS = tuple(name for name, _ in _LWOB_VALUES.values())
+# Used if a surface is smooth but has no angle, 89.5 degrees.
+_LWOB_ANGLE = math.radians(89.5)
 
 
 def _read_lwob_texture_block(texture, name, data):
@@ -1248,28 +1268,37 @@ def _read_lwob_texture_block(texture, name, data):
     elif name == b"TOPC":
         (texture.opac,) = struct.unpack(">f", data[:4])
     elif name == b"TWRP":
-        (texture.wrap,) = struct.unpack(">H", data[:2])
+        texture.wrap = _LWOB_WRAPS.get(struct.unpack(">H", data[:2])[0], 1)
     elif name == b"TCLR":
         texture.value = tuple(value / 255.0 for value in data[:3])
     elif name == b"TVAL":
         texture.value = (struct.unpack(">h", data[:2])[0] / 256.0,) * 3
     elif name == b"TAMP":
         (texture.amplitude,) = struct.unpack(">f", data[:4])
-    elif name[:3] == b"TFP":
+    elif name[:3] in (b"TFP", b"TSP"):  # TSP is an older name.
+        name = b"TFP" + name[3:]
         (texture.parameters[name],) = struct.unpack(">f", data[:4])
         # An image uses these for how often it goes around the object.
         texture.repeat = tuple(
             texture.parameters.get(block) or 1.0 for block in (b"TFP0", b"TFP1")
         )
-    elif name[:3] == b"TIP":
+    elif name[:3] == b"TIP" or name == b"TFRQ":  # TFRQ is an older name.
+        name = b"TIP0" if name == b"TFRQ" else name
         (texture.parameters[name],) = struct.unpack(">h", data[:2])
     else:
         return False
     return True
 
 
-def read_surf_5(surf_bytes, lwo, dirpath=None):
-    """Read the object's surface data."""
+def _add_lwob_clip(lwo, path):
+    """Give an image a clip as in an LWO2 file, and return its index."""
+    index = len(lwo.clips) + 1
+    lwo.clips[index] = path
+    return index
+
+
+def read_surf_5(surf_bytes, lwo):
+    """Read a surface of an LWOB or LWLO file."""
     if len(lwo.surfs) == 0:
         print("Reading Object Surfaces 5")
 
@@ -1277,100 +1306,85 @@ def read_surf_5(surf_bytes, lwo, dirpath=None):
     name, name_len = read_lwostring(surf_bytes)
     if len(name) != 0:
         surf.name = name
+    surf.refl_mode = 3
 
+    flags = angle = None
+    values = {}
     texture = None
-    offset = name_len
-    chunk_len = len(surf_bytes)
-    while offset < chunk_len:
-        (subchunk_name,) = struct.unpack("4s", surf_bytes[offset : offset + 4])
-        offset += 4
-        (subchunk_len,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
-        offset += 2
-
-        # Now test which subchunk it is.
-        if subchunk_name == b"COLR":
-            color = struct.unpack(">BBBB", surf_bytes[offset : offset + 4])
-            surf.colr = [color[0] / 255.0, color[1] / 255.0, color[2] / 255.0]
-
-        elif subchunk_name == b"DIFF":
-            (surf.diff,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-            surf.diff /= 256.0  # Yes, 256 not 255.
-
-        elif subchunk_name == b"LUMI":
-            (surf.lumi,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-            surf.lumi /= 256.0
-
-        elif subchunk_name == b"SPEC":
-            (surf.spec,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-            surf.spec /= 256.0
-
-        elif subchunk_name == b"REFL":
-            (surf.refl,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-            surf.refl /= 256.0
-
-        elif subchunk_name == b"TRAN":
-            (surf.tran,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-            surf.tran /= 256.0
-
-        elif subchunk_name == b"RIND":
-            (surf.rind,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"GLOS":
+    masks = []
+    for name, data in _iter_lwo2_blocks(surf_bytes[name_len:]):
+        if name == b"COLR":
+            surf.colr = [value / 255.0 for value in data[:3]]
+        elif name == b"FLAG":
+            (flags,) = struct.unpack(">H", data[:2])
+        elif name in _LWOB_VALUES:
+            values[name] = struct.unpack(">h", data[:2])[0] / 256.0  # Not 255
+        elif name in _LWOB_FLOATS:
+            (values[name],) = struct.unpack(">f", data[:4])
+        elif name == b"RIND":
+            (surf.rind,) = struct.unpack(">f", data[:4])
+        elif name == b"GLOS":
             # The exponent of the highlight, from 16 (low) to 1024 (maximum). LWO2
             # has the same range from 0.2 to 0.8.
-            (exponent,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
+            (exponent,) = struct.unpack(">h", data[:2])
             surf.glos = max((math.log2(max(exponent, 1)) - 2.0) / 10.0, 0.0)
-
-        elif subchunk_name == b"SMAN":
-            (surf.angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-            surf.smooth = surf.angle > 0.0
-
-        elif subchunk_name in _LWOB_CHANNELS:
+        elif name == b"SMAN":
+            (angle,) = struct.unpack(">f", data[:4])
+        elif name == b"RFLT":
+            (surf.refl_mode,) = struct.unpack(">H", data[:2])
+        elif name == b"RIMG":
+            path, _ = read_lwostring(data)
+            if path not in ("", "(none)"):
+                surf.refl_clip = _add_lwob_clip(lwo, path)
+        elif name in _LWOB_CHANNELS:
             texture = _surf_texture()
-            texture.channel = _LWOB_CHANNELS[subchunk_name]
-            texture.func, _ = read_lwostring(surf_bytes[offset:])
+            texture.channel = _LWOB_CHANNELS[name]
+            texture.func, _ = read_lwostring(data)
             texture.parameters = {}
             texture.projection = _LWOB_PROJECTIONS.get(texture.func, 0)
             if not texture.func.endswith("Image Map"):
                 texture.type = "PROC"
                 surf.textures.setdefault(texture.channel, []).append(texture)
-
-        elif subchunk_name == b"TIMG":
-            path, _ = read_lwostring(surf_bytes[offset:])
-            if texture is not None and texture.type == "IMAP" and path != "(none)":
-                texture.clipid = len(lwo.clips) + 1
-                lwo.clips[texture.clipid] = path
+        elif name == b"TIMG":
+            path, _ = read_lwostring(data)
+            if (
+                texture is not None
+                and texture.type == "IMAP"
+                and path not in ("", "(none)")
+            ):
+                texture.clipid = _add_lwob_clip(lwo, path)
                 surf.textures.setdefault(texture.channel, []).append(texture)
+        elif name == b"TALP":
+            path, _ = read_lwostring(data)
+            if texture is not None and path not in ("", "(none)"):
+                masks.append((texture, path))
+        elif texture is None or not _read_lwob_texture_block(texture, name, data):
+            if name not in (b"ALPH", b"EDGE", b"GLOW", b"TAAS"):
+                print(f"Unimplemented SubBlock: {name}")
 
-        elif texture is not None and _read_lwob_texture_block(
-            texture, subchunk_name, surf_bytes[offset : offset + subchunk_len]
-        ):
-            pass
-        elif subchunk_name == b"FLAG":
-            pass  # SKIPPING
-        elif subchunk_name == b"VLUM":
-            pass  # SKIPPING
-        elif subchunk_name == b"VDIF":
-            pass  # SKIPPING
-        elif subchunk_name == b"VSPC":
-            pass  # SKIPPING
-        elif subchunk_name == b"VRFL":
-            pass  # SKIPPING
-        elif subchunk_name == b"VTRN":
-            pass  # SKIPPING
-        elif subchunk_name == b"RFLT":
-            (surf.refl_mode,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
-        elif subchunk_name == b"RIMG":
-            path, _ = read_lwostring(surf_bytes[offset:])
-            if path not in ("", "(none)"):
-                surf.refl_clip = len(lwo.clips) + 1
-                lwo.clips[surf.refl_clip] = path
-        elif subchunk_name == b"ALPH":
-            pass  # SKIPPING
-        else:
-            print(f"Unimplemented SubBlock: {subchunk_name}")
+    # A value that isn't in the file is zero, also the diffuse one.
+    for name, (float_name, attribute) in _LWOB_VALUES.items():
+        default = 1.0 if name == b"LUMI" and flags and flags & 1 else 0.0
+        value = values.get(float_name, values.get(name, default))
+        setattr(surf, attribute, value)
 
-        offset += subchunk_len
+    # The angle is in the file too if the surface isn't smooth.
+    is_smooth = angle is not None if flags is None else bool(flags & 4)
+    surf.angle = _LWOB_ANGLE if angle is None else angle
+    surf.smooth = is_smooth and surf.angle > 0.0
+
+    # The alpha image of a texture is a layer of its own in newer files.
+    for texture, path in masks:
+        layers = surf.textures.get(texture.channel, [])
+        places = [index for index, layer in enumerate(layers) if layer is texture]
+        if not places:
+            continue  # The texture has no image.
+        mask = copy.copy(texture)
+        mask.type = "IMAP"
+        mask.clipid = _add_lwob_clip(lwo, path)
+        mask.opactype = 5
+        mask.nega = False
+        layers.insert(places[0] + 1, mask)
 
     lwo.surfs[surf.name] = surf
 
@@ -1634,7 +1648,7 @@ class lwoObject:
             if rootchunk.chunkname == b"SRFS":
                 read_tags(rootchunk.read(), self)
             elif rootchunk.chunkname == b"LAYR":
-                read_layr_5(rootchunk.read(), self.layers)
+                read_layr_5(rootchunk.read(), self.layers, self.ch.load_hidden)
             elif rootchunk.chunkname == b"PNTS":
                 if len(self.layers) == 0:
                     # LWOB files have no LAYR chunk to set this up.
@@ -1652,3 +1666,8 @@ class lwoObject:
                 # if handle_layer:
                 print(f"Skipping Chunk: {rootchunk.chunkname}")
                 rootchunk.skip()
+
+        # Don't leave the user with nothing to see.
+        if not any(layer.pnts and not layer.hidden for layer in self.layers):
+            for layer in self.layers:
+                layer.hidden = False

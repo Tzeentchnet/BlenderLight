@@ -63,6 +63,11 @@ If images of a single file can't be found, BlenderLight asks for their folder.
 When you import several files, or import from a script, it finishes without them
 and shows a warning.
 
+A layered LightWave 5 object (`LWLO`) also has the layers that were in the
+background when it was saved, often older versions of the same part. BlenderLight
+imports them hidden, in the viewport and in renders. Turn on **Load Hidden
+Layers** to show them, or press Alt+H to show them only in the viewport.
+
 ## Development
 
 The fixture corpus contains 83 LWOB, LWO2, and LWO3 objects. The validator
@@ -99,6 +104,7 @@ The same validation runs in GitHub Actions on Windows and Linux.
 - LWO3 materials are read from the material node and the image layers in it.
   Other nodes, such as an Image node connected to the material, are not
   translated.
+- Curves of `LWOB` and `LWLO` objects are left out.
 - The contrast of noise and the height of bumps are estimates.
 
 ## Credits and license

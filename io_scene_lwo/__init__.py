@@ -56,8 +56,22 @@ def _list_names(paths):
 
 
 def _build(lwo, ch):
+    """Build the objects, and return how many of them are hidden."""
     lwo.validate_lwo()
     build_objects(lwo, ch)
+    return sum(layer.hidden for layer in lwo.layers)
+
+
+def _report(operator, warnings, hidden):
+    """Tell the user what an import that finished left out or doesn't show."""
+    messages = list(warnings)
+    if hidden:
+        layers = "layer is" if hidden == 1 else "layers are"
+        messages.append(
+            f"{hidden} background {layers} hidden, see the option Load Hidden Layers"
+        )
+    if messages:
+        operator.report({"WARNING"} if warnings else {"INFO"}, ". ".join(messages))
 
 
 def _finish_without_images():
@@ -179,14 +193,14 @@ class WM_OT_lwo_file_browser(Operator):
                 bpy.types.Scene.lwo = lwo
                 _prompt_for_images(f"Images not found: {_list_names(missing)}")
                 return {"FINISHED"}
-            _build(lwo, ch)
+            hidden = _build(lwo, ch)
         except Exception as err:
             traceback.print_exc()
             self.report({"ERROR"}, f"Import failed: {err}")
             return {"CANCELLED"}
 
-        if missing:
-            self.report({"WARNING"}, f"Images not found: {_list_names(missing)}")
+        warnings = [f"Images not found: {_list_names(missing)}"] if missing else []
+        _report(self, warnings, hidden)
         return {"FINISHED"}
 
 
@@ -214,7 +228,8 @@ class IMPORT_OT_lwo(Operator, ImportHelper):
     )
     LOAD_HIDDEN: BoolProperty(
         name="Load Hidden Layers",
-        description="Load object layers that have been marked as hidden",
+        description="Load object layers that have been marked as hidden, and show "
+        "the background layers of LightWave 5 objects",
         default=False,
     )
     SKEL_TO_ARM: BoolProperty(
@@ -247,6 +262,7 @@ class IMPORT_OT_lwo(Operator, ImportHelper):
         can_prompt = self.options.is_invoke and len(paths) == 1
         errors = {}
         all_missing = []
+        hidden = 0
         for path in paths:
             ch.images = {}
             lwo = lwoObject(path)
@@ -257,7 +273,7 @@ class IMPORT_OT_lwo(Operator, ImportHelper):
                     bpy.types.Scene.lwo = lwo
                     _prompt_for_images(f"Images not found: {_list_names(missing)}")
                     return {"FINISHED"}
-                _build(lwo, ch)
+                hidden += _build(lwo, ch)
                 all_missing += missing
             except lwoUnsupportedFileException as err:
                 errors[path] = str(err)
@@ -272,15 +288,14 @@ class IMPORT_OT_lwo(Operator, ImportHelper):
                 self.report({"ERROR"}, f"Files not imported: {_list_names(errors)}")
             return {"CANCELLED"}
 
-        messages = []
+        warnings = []
         if errors:
             for path, message in errors.items():
                 print(f"WARNING: {path}: {message}")
-            messages.append(f"Files not imported: {_list_names(errors)}")
+            warnings.append(f"Files not imported: {_list_names(errors)}")
         if all_missing:
-            messages.append(f"Images not found: {_list_names(all_missing)}")
-        if messages:
-            self.report({"WARNING"}, ". ".join(messages))
+            warnings.append(f"Images not found: {_list_names(all_missing)}")
+        _report(self, warnings, hidden)
         return {"FINISHED"}
 
     def get_paths(self):
