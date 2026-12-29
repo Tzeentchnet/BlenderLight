@@ -253,7 +253,7 @@ class _surf_texture(_lwo_base):
         self.center = (0.0, 0.0, 0.0)
         self.size = (1.0, 1.0, 1.0)
         self.rotation = (0.0, 0.0, 0.0)
-        self.wrap = 1
+        self.wrap = (1, 1)  # Across the image and up
         self.repeat = (1.0, 1.0)  # Around a cylinder or sphere
         self.uvname = ""
         self.channel = "COLR"
@@ -962,6 +962,13 @@ def _read_lwo3_layer_blocks(data):
     return blocks
 
 
+def _read_wraps(data):
+    """Return how an image is wrapped, one that isn't known is repeated."""
+    (width,) = struct.unpack(">H", data[:2])
+    (height,) = struct.unpack(">H", data[2:4]) if len(data) >= 4 else (width,)
+    return tuple(wrap if wrap in range(4) else 1 for wrap in (width, height))
+
+
 def _read_texture_value(data):
     """Return the color of a procedural texture, which can also be one value."""
     if len(data) >= 12:
@@ -1030,10 +1037,11 @@ def _read_lwo3_texture(layer_data, channel):
     for name, attribute in {
         b"PROJ": "projection",
         b"AXIS": "axis",
-        b"WRAP": "wrap",
     }.items():
         if len(blocks.get(name, b"")) >= 2:
             setattr(texture, attribute, struct.unpack(">H", blocks[name][:2])[0])
+    if len(blocks.get(b"WRAP", b"")) >= 2:
+        texture.wrap = _read_wraps(blocks[b"WRAP"])
     if b"VMAP" in blocks:
         texture.uvname, _ = read_lwostring(blocks[b"VMAP"])
 
@@ -1218,7 +1226,7 @@ def read_texture(block_data):
         elif name == b"TAMP":
             (texture.amplitude,) = struct.unpack(">f", data[:4])
         elif name == b"WRAP":
-            (texture.wrap,) = struct.unpack(">H", data[:2])
+            texture.wrap = _read_wraps(data)
         elif name == b"WRPW":
             repeat[0] = struct.unpack(">f", data[:4])[0] or 1.0
         elif name == b"WRPH":
@@ -1307,6 +1315,7 @@ _LWOB_PROJECTIONS = {
     "Spherical Image Map": 2,
     "Cubic Image Map": 3,
 }
+_FRONT_PROJECTION = 4  # From the camera, so it isn't used.
 # LWOB files have the wrap modes black, clamp, repeat and mirror. These are the
 # numbers that LWO2 has for them.
 _LWOB_WRAPS = {0: 0, 1: 3, 2: 1, 3: 2}
@@ -1336,7 +1345,7 @@ def _read_lwob_texture_block(texture, name, data):
     elif name == b"TOPC":
         (texture.opac,) = struct.unpack(">f", data[:4])
     elif name == b"TWRP":
-        texture.wrap = _LWOB_WRAPS.get(struct.unpack(">H", data[:2])[0], 1)
+        texture.wrap = tuple(_LWOB_WRAPS.get(wrap, 1) for wrap in _read_wraps(data))
     elif name == b"TCLR":
         texture.value = tuple(value / 255.0 for value in data[:3])
     elif name == b"TVAL":
@@ -1409,7 +1418,7 @@ def read_surf_5(surf_bytes, lwo):
             texture.channel = _LWOB_CHANNELS[name]
             texture.func, _ = read_lwostring(data)
             texture.parameters = {}
-            texture.projection = _LWOB_PROJECTIONS.get(texture.func, 0)
+            texture.projection = _LWOB_PROJECTIONS.get(texture.func, _FRONT_PROJECTION)
             if not texture.func.endswith("Image Map"):
                 texture.type = "PROC"
                 surf.textures.setdefault(texture.channel, []).append(texture)

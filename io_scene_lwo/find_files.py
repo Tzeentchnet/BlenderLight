@@ -47,33 +47,37 @@ def _network_server(path):
     return split_path(share)[0].lower() if split_path(share) else ""
 
 
+def _is_too_large(folder):
+    """Return whether a folder is a whole drive or the home folder."""
+    return folder == os.path.expanduser("~") or os.path.dirname(folder) == folder
+
+
 def guess_project_folder(folder):
     """Return the folder to search for an object's images, or None.
 
     Never return a whole drive or home folder, searching those takes too long.
     """
-    home = os.path.expanduser("~")
     project = path = folder
     for _ in range(LEVELS):
         path, name = os.path.split(path)
-        if not name or path == home:
+        if not name or _is_too_large(path):
             break
         # LightWave projects keep objects in folders like "Objects".
         if re.search(r"(scene|object)s?$", name, re.IGNORECASE):
             project = path
-    if project == home or os.path.dirname(project) == project:
-        return None
-    return project
+    return None if _is_too_large(project) else project
 
 
 class ImageFinder:
     def __init__(self, filename, search_paths=(), recursive=True):
         self.filename = os.path.abspath(filename)
         folder = os.path.dirname(self.filename)
-        # Each folder to search by name, and whether to search below it.
-        self.search_folders = [(path, recursive) for path in search_paths]
+        # Each folder to search by name, and whether to search below it. The other
+        # folders can be from an earlier import, so the object's own one comes first
+        # and then the last one that was chosen.
         project = guess_project_folder(folder)
-        self.search_folders.append((project or folder, project is not None))
+        self.search_folders = [(project or folder, project is not None)]
+        self.search_folders += [(path, recursive) for path in reversed(search_paths)]
 
         self.folders = []
         for _ in range(LEVELS + 1):
@@ -81,7 +85,7 @@ class ImageFinder:
                 self.folders.append(folder)
             folder = os.path.dirname(folder)
         self.names = {}  # {folder: {name in lower case: name}}
-        self.files = None  # {name in lower case: [path]}
+        self.files = {}  # {search folder: {name in lower case: [path]}}
 
     def find(self, stored_path):
         """Return the current path of an image, or None."""
@@ -133,19 +137,21 @@ class ImageFinder:
             folder = os.path.join(folder, name)
         return os.path.normpath(folder) if os.path.isfile(folder) else None
 
+    def _list_files(self, search_folder, recursive):
+        """Return the paths of the files in a folder, by name in lower case."""
+        if search_folder not in self.files:
+            files = self.files[search_folder] = {}
+            for folder, folders, names in os.walk(search_folder):
+                folders.sort()
+                for name in sorted(names):
+                    path = os.path.join(folder, name)
+                    files.setdefault(name.lower(), []).append(path)
+                if not recursive:
+                    break
+        return self.files[search_folder]
+
     def _search(self, parts):
         """Return the file with this name that shares most of the stored path."""
-        if self.files is None:
-            self.files = {}
-            for search_folder, recursive in self.search_folders:
-                for folder, folders, names in os.walk(search_folder):
-                    folders.sort()
-                    for name in sorted(names):
-                        path = os.path.join(folder, name)
-                        self.files.setdefault(name.lower(), []).append(path)
-                    if not recursive:
-                        break
-
         wanted = [part.lower() for part in reversed(parts)]
 
         def shared_parts(path):
@@ -156,4 +162,8 @@ class ImageFinder:
                 count += 1
             return count
 
-        return max(self.files.get(wanted[0], []), key=shared_parts, default=None)
+        for search_folder, recursive in self.search_folders:
+            found = self._list_files(search_folder, recursive).get(wanted[0])
+            if found:
+                return max(found, key=shared_parts)
+        return None

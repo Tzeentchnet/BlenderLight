@@ -22,7 +22,7 @@ for folder in (ROOT, ROOT / "scripts"):
 
 import io_scene_lwo  # noqa: E402
 from io_scene_lwo import lwoObject  # noqa: E402
-from io_scene_lwo.find_files import ImageFinder  # noqa: E402
+from io_scene_lwo.find_files import ImageFinder, guess_project_folder  # noqa: E402
 import synthetic_lwo as lwo  # noqa: E402
 
 # The gray that LightWave gives to surfaces without a color.
@@ -603,6 +603,17 @@ def validate_missing_image_prompt():
             require(bpy.types.Scene.lwo is None, "a finished import is still pending")
 
             start_import()
+            errors = []
+            originals = io_scene_lwo._build, io_scene_lwo._show_error
+            io_scene_lwo._build = None  # Calling this is an error.
+            io_scene_lwo._show_error = errors.append
+            try:
+                io_scene_lwo._finish_without_images()
+            finally:
+                io_scene_lwo._build, io_scene_lwo._show_error = originals
+            require(len(errors) == 1, "a failed import has no message")
+
+            start_import()
             bpy.ops.wm.lwo_open_browser(directory=str(empty), cancel_search=True)
             require(len(meshes()) == 1, "Cancel Search lost the import")
             start_import()
@@ -720,6 +731,10 @@ def validate_old_surfaces(folder):
             lwo.block(b"TSIZ", lwo.floats(3, 3, 3)),
         ),
         "Repeated": (planar, image, lwo.block(b"TWRP", lwo.shorts(2, 2))),
+        "Front": (
+            lwo.block(b"CTEX", lwo.string("Front Projection Image Map")),
+            image,
+        ),
         "Old names": (
             lwo.block(b"CTEX", lwo.string("Fractal Noise")),
             lwo.block(b"TFRQ", lwo.shorts(6)),
@@ -763,6 +778,8 @@ def validate_old_surfaces(folder):
         wanted = {"old.png", "alpha.png"} if name == "Masked" else {"old.png"}
         require(names == wanted, f"{name} surface has the images {names}")
     require(used_mixes(materials["Masked"].node_tree.nodes), "alpha image is not used")
+    nodes = materials["Front"].node_tree.nodes
+    require(all(node.type != "TEX_IMAGE" for node in nodes), "front projection is used")
 
     nodes = materials["Old names"].node_tree.nodes
     (noise,) = [node for node in nodes if node.type == "TEX_NOISE"]
@@ -933,6 +950,113 @@ def validate_materials(folder):
     require(close(position, (0, 0, 0)), "projection doesn't ignore the pivot")
 
 
+def validate_left_out_layers(folder):
+    """An alpha layer goes with the layer below it."""
+    for name in ("base.png", "alpha.png"):
+        write_image(folder, name)
+    planar = lwo.block(b"PROJ", lwo.shorts(0))
+    layers = (
+        lwo.texture(b"COLR", 1, planar, ordinal=b"\x80"),
+        lwo.procedural(b"COLR", "Unknown", b"", (1, 0, 0), ordinal=b"\x90"),
+        lwo.texture(b"COLR", 2, planar, ordinal=b"\xa0", blend=5),
+    )
+    obj = import_synthetic(
+        folder,
+        "left_out.lwo",
+        b"LWO2",
+        lwo.tags("S"),
+        lwo.points(lwo.SQUARE),
+        lwo.polygons([(0, 1, 2, 3)]),
+        lwo.surface_tags([0]),
+        lwo.image(1, "base.png"),
+        lwo.image(2, "alpha.png"),
+        # Glossiness from a damaged file
+        lwo.surface("S", *layers, lwo.block(b"GLOS", lwo.floats(-500.0))),
+    )
+    nodes = obj.data.materials["S"].node_tree.nodes
+    images = [node.image.name for node in nodes if node.type == "TEX_IMAGE"]
+    require(images == ["base.png"], f"the surface has the images {images}")
+
+
+def validate_wraps(folder):
+    """An image can repeat in another way across than up."""
+    write_image(folder, "used.png")
+    planar = lwo.block(b"PROJ", lwo.shorts(0))
+    # The extension of the image node, and what is done with one coordinate
+    expected = {
+        (1, 1): ("REPEAT", None),
+        (0, 1): ("REPEAT", "COMPARE"),
+        (2, 0): ("MIRROR", "COMPARE"),
+        (3, 1): ("REPEAT", "MINIMUM"),
+        (2, 1): ("MIRROR", "FRACT"),
+    }
+    names = [str(wraps) for wraps in expected]
+    obj = import_synthetic(
+        folder,
+        "wraps.lwo",
+        b"LWO2",
+        lwo.tags(*names),
+        lwo.points(lwo.SQUARE * len(names)),
+        lwo.polygons([range(4 * i, 4 * i + 4) for i in range(len(names))]),
+        lwo.surface_tags(range(len(names))),
+        lwo.image(1, "used.png"),
+        *(
+            lwo.surface(
+                str(wraps),
+                lwo.texture(b"COLR", 1, planar, lwo.block(b"WRAP", lwo.shorts(*wraps))),
+            )
+            for wraps in expected
+        ),
+    )
+    for name, (extension, operation) in zip(names, expected.values()):
+        nodes = obj.data.materials[name].node_tree.nodes
+        (image,) = [node for node in nodes if node.type == "TEX_IMAGE"]
+        require(image.extension == extension, f"{name} has {image.extension}")
+        operations = {node.operation for node in nodes if node.type == "MATH"}
+        require(
+            operation in operations if operation else not operations,
+            f"{name} has the operations {operations}",
+        )
+
+
+def validate_projected_places(folder):
+    """Every mesh whose material needs the points without a pivot has them."""
+    write_image(folder, "used.png")
+    planar = lwo.texture(b"COLR", 1, lwo.block(b"PROJ", lwo.shorts(0)))
+
+    def write(name, surface_name, pivot):
+        return lwo.write(
+            Path(folder, name),
+            b"LWO2",
+            lwo.tags(surface_name),
+            lwo.layer(pivot=pivot, name=name),
+            lwo.points([(x + 1, y, z) for x, y, z in lwo.SQUARE]),
+            lwo.polygons([(0, 1, 2, 3)]),
+            lwo.surface_tags([0]),
+            lwo.image(1, "used.png"),
+            lwo.surface(surface_name, planar),
+        )
+
+    reset_importer()
+    # The second file has no pivot, but gets the material of the first one.
+    for name, surface_name, pivot in (
+        ("pivot.lwo", "Hull", (3, 0, 0)),
+        ("same.lwo", "Hull", (0, 0, 0)),
+        ("unnamed.lwo", "", (3, 0, 0)),
+    ):
+        path = write(name, surface_name, pivot)
+        result = bpy.ops.import_scene.lwo(
+            filepath=str(path), USE_EXISTING_MATERIALS=bool(surface_name)
+        )
+        require(result == {"FINISHED"}, f"{name}: operator returned {result}")
+        mesh = bpy.context.view_layer.objects.active.data
+        attribute = mesh.attributes.get("lwo_position")
+        require(attribute is not None, f"{name} has no positions")
+        x = lwo.SQUARE[0][0] + 1
+        require(close(attribute.data[0].vector[0], x), f"{name} has wrong positions")
+    require(len(bpy.data.materials) == 2, "the existing material is not used")
+
+
 def validate_new_texture_layers(folder):
     """An attribute of an LWO3 surface has a stack of layers, each with its own place."""
     hull = Path(ROOT, "tests/lwo_interceptor/src/LWO3/Federation - Interceptor/objects")
@@ -1074,6 +1198,23 @@ def validate_image_search(folder):
         require(found and Path(found) == stored, f"{path} was found at {found}")
     require(finder.find("other.png") is None, "found an image that doesn't exist")
 
+    # Folders that were chosen for other objects only have what is missing here.
+    chosen = [Path(folder, name) for name in ("first", "second")]
+    for path in chosen:
+        path.mkdir()
+        for name in ("plate.png", "decal.png"):
+            Path(path, name).write_bytes(b"")
+    finder = ImageFinder(source, [str(path) for path in chosen])
+    found = finder.find("C:/work/plate.png")
+    require(found and Path(found) == stored, f"used {found} of another object")
+    found = finder.find("C:/work/decal.png")
+    require(found and Path(found) == chosen[1] / "decal.png", f"decal is {found}")
+
+    root = os.path.abspath(os.sep)
+    objects = os.path.join(root, "Objects", "Ship")
+    require(guess_project_folder(objects) == objects, "folders below an object")
+    require(guess_project_folder(root) is None, "a whole drive is searched")
+
     probed = []
     original = os.path.isfile
     os.path.isfile = lambda path: probed.append(str(path)) or False
@@ -1120,6 +1261,9 @@ def main():
             ("smoothing angle", in_folder(validate_smoothing)),
             ("point and corner maps", in_folder(validate_point_and_corner_maps)),
             ("material values and images", in_folder(validate_materials)),
+            ("left out layers", in_folder(validate_left_out_layers)),
+            ("wrap modes", in_folder(validate_wraps)),
+            ("projected places", in_folder(validate_projected_places)),
             ("LWO3 texture layers", in_folder(validate_new_texture_layers)),
             ("procedural patterns", in_folder(validate_patterns)),
             ("bumps and reflections", in_folder(validate_bumps_and_reflections)),

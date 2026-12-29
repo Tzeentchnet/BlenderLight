@@ -107,6 +107,7 @@ The same validation runs in GitHub Actions on Windows and Linux.
   noise has the same size and detail as LightWave's, but not the same shapes.
 - Gradients that depend on lights, bumps, or other objects are left out.
 - Only the first image of an image sequence is used.
+- A cubic projection repeats an image in the same way across and up.
 - LWO3 materials are read from the material node and the image layers in it.
   Other nodes, such as an Image node connected to the material, are not
   translated.

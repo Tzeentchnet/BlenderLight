@@ -34,7 +34,6 @@ from .gen_material import (
     POSITION_ATTRIBUTE,
     get_existing,
     lwo2cycles,
-    needs_positions,
 )
 from .lwoObject import _obj_surf
 
@@ -415,6 +414,14 @@ def _mark_sharp_edges(mesh, smoothing_angles, groups):
             name="sharp_edge", type="BOOLEAN", domain="EDGE"
         )
         attribute.data.foreach_set("value", sharp)
+
+
+def _reads_positions(material):
+    """Return whether a material, which can be an existing one, needs the points."""
+    return any(
+        node.type == "ATTRIBUTE" and node.attribute_name == POSITION_ATTRIBUTE
+        for node in material.node_tree.nodes
+    )
 
 
 def _set_positions(mesh, coordinates, pivot):
@@ -805,11 +812,6 @@ def _build_objects(lwo, ch):
     # The origin of an object is the pivot of its layer, but the place of a
     # projected image doesn't depend on that.
     use_positions = any(any(layer_data.pivot) for layer_data in lwo.layers)
-    projected_surfs = {
-        key
-        for key, surf in lwo.surfs.items()
-        if use_positions and needs_positions(surf)
-    }
     used_uv_maps = {
         texture.uvname
         for surf in lwo.surfs.values()
@@ -865,9 +867,7 @@ def _build_objects(lwo, ch):
         if not add_subd:  # The edges aren't sharp once they are subdivided.
             groups = _get_smoothing_groups(me, layer_data, polygon_remap)
             _mark_sharp_edges(me, smoothing_angles, groups)
-        if projected_surfs.intersection(
-            lwo.tags[tag_index] for tag_index in layer_data.surf_tags
-        ):
+        if any(_reads_positions(material) for material in me.materials):
             _set_positions(me, coordinates, layer_data.pivot)
 
         # Create the Vertex Groups (LW's Weight Maps).

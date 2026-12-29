@@ -74,6 +74,14 @@ def _report(operator, warnings, hidden):
         operator.report({"WARNING"} if warnings else {"INFO"}, ". ".join(messages))
 
 
+def _show_error(message):
+    def draw(menu, context):  # gui: no cover
+        menu.layout.label(text=message)
+
+    if not bpy.app.background:  # gui: no cover
+        bpy.context.window_manager.popup_menu(draw, title="Import LWO", icon="ERROR")
+
+
 def _finish_without_images():
     """Build the pending import, leaving out any images that were not found."""
     lwo = bpy.types.Scene.lwo
@@ -81,8 +89,14 @@ def _finish_without_images():
         return
 
     bpy.types.Scene.lwo = None
-    missing = lwo.resolve_clips()
-    _build(lwo, bpy.types.Scene.ch)
+    try:
+        missing = lwo.resolve_clips()
+        _build(lwo, bpy.types.Scene.ch)
+    except Exception as err:
+        # An operator that is cancelled can't report anything.
+        traceback.print_exc()
+        _show_error(f"Import failed: {err}")
+        return
     print(f"WARNING: Images not found: {_list_names(missing)}")
 
     # Blender does not add an undo step when an operator is cancelled.

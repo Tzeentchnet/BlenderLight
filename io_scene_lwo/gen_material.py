@@ -64,6 +64,8 @@ _WRAP_GROUPS = {1: "LightWave Cylinder", 2: "LightWave Sphere"}
 POSITION_ATTRIBUTE = "lwo_position"
 
 _EXTENSIONS = {0: "CLIP", 1: "REPEAT", 2: "MIRROR", 3: "EXTEND"}
+# If an image has two of these, the first one is done without the image node.
+_WRAP_ORDER = (0, 3, 1, 2)
 
 # LightWave's opacity types. Texture displacement (6) isn't a color.
 _BLEND_TYPES = {
@@ -125,7 +127,7 @@ def get_roughness(glossiness):
     LightWave's highlight has the exponent 2 ** (10 * glossiness + 2), which is
     close to a roughness of (2 / exponent) ** (1 / 4).
     """
-    return min(2 ** (-(10 * glossiness + 1) / 4), 1.0)
+    return 2 ** (-(10 * max(0.0, glossiness) + 1) / 4)
 
 
 def load_image(image_path, has_colors):
@@ -158,15 +160,6 @@ def _is_projected(texture):
     if texture.type != "IMAP":
         return _get_pattern(texture) is not None
     return texture.image is not None and texture.projection in _PROJECTIONS
-
-
-def needs_positions(surf):
-    """Return whether a texture is placed on the object without a UV map."""
-    return any(
-        texture.enab and _is_projected(texture)
-        for textures in surf.textures.values()
-        for texture in textures
-    )
 
 
 class _MaterialBuilder:
@@ -254,6 +247,37 @@ class _MaterialBuilder:
         self.tree.links.new(vector, center.inputs["Vector"])
         return center.outputs["Vector"]
 
+    def _wrap(self, vector, wraps, image):
+        """Add the nodes for an image that repeats in another way across than up.
+
+        An image node does the same for both. Here one of them is done with the
+        coordinate, so that it doesn't matter what the node does with it. Return the
+        vector, what the node has to do, and where the image shows or None.
+        """
+        if vector is None:  # The node uses the first UV map.
+            vector = self.new("ShaderNodeUVMap").outputs["UV"]
+        separate = self.new("ShaderNodeSeparateXYZ")
+        self.tree.links.new(vector, separate.inputs[0])
+        coordinates = list(separate.outputs)
+
+        axis = min((0, 1), key=lambda axis: _WRAP_ORDER.index(wraps[axis]))
+        value = coordinates[axis]
+        inside = None
+        if wraps[axis] == 0:
+            inside = self.math("COMPARE", value, 0.5, 0.5)
+        elif wraps[axis] == 3:
+            # Stay in the middle of the last pixel, the next one is another side.
+            half = 0.5 / max(image.size[axis], 1)
+            value = self.math("MINIMUM", self.math("MAXIMUM", value, half), 1.0 - half)
+        else:
+            value = self.math("FRACT", value)
+        coordinates[axis] = value
+
+        combine = self.new("ShaderNodeCombineXYZ")
+        for source, socket in zip(coordinates, combine.inputs):
+            self.tree.links.new(source, socket)
+        return combine.outputs[0], wraps[1 - axis], inside
+
     def _image(self, texture, has_colors):
         """Add an image, and return its color."""
         vector = None
@@ -277,15 +301,30 @@ class _MaterialBuilder:
             uv_map.uv_map = texture.uvname
             vector = uv_map.outputs["UV"]
 
+        image = load_image(texture.image, has_colors)
+        wraps = texture.wrap
+        if texture.projection in _WRAP_GROUPS:
+            wraps = wraps[1:] * 2  # The image always goes around the object.
+        inside = None
+        if wraps[0] != wraps[1]:
+            if projection == "BOX":
+                name = os.path.basename(texture.image)
+                print(f"WARNING: {self.surf.name}: {name} repeats the same both ways")
+            else:
+                vector, wrap, inside = self._wrap(vector, wraps, image)
+                wraps = (wrap,)
+
         node = self.new("ShaderNodeTexImage")
-        node.image = load_image(texture.image, has_colors)
+        node.image = image
         node.label = f"{texture.channel}: {os.path.basename(texture.image)}"
         node.projection = projection
-        node.extension = _EXTENSIONS.get(texture.wrap, "REPEAT")
+        node.extension = _EXTENSIONS.get(wraps[0], "REPEAT")
         if vector is not None:
             self.tree.links.new(vector, node.inputs["Vector"])
 
         color = node.outputs["Color"]
+        if inside is not None:
+            color = self._mix("MULTIPLY", 1.0, color, inside)
         if texture.nega:
             invert = self.new("ShaderNodeInvert")
             self.tree.links.new(color, invert.inputs["Color"])
@@ -331,13 +370,21 @@ class _MaterialBuilder:
         return True
 
     def get_textures(self, channel):
-        """Return the textures of a channel that can be used, the lowest first."""
-        textures = [
-            texture
-            for texture in self.surf.textures.get(channel, ())
-            if texture.enab and self._is_supported(texture)
-        ]
-        return sorted(textures, key=lambda texture: texture.ordinal)
+        """Return the textures of a channel that can be used, the lowest first.
+
+        An alpha layer is left out with the layer below it, it can't have another.
+        """
+        textures = self.surf.textures.get(channel, ())
+        result = []
+        is_used = True
+        for texture in sorted(textures, key=lambda texture: texture.ordinal):
+            if texture.opactype != _ALPHA:
+                is_used = texture.enab and self._is_supported(texture)
+                if is_used:
+                    result.append(texture)
+            elif is_used and texture.enab and self._is_supported(texture):
+                result.append(texture)
+        return result
 
     def stack(self, textures, base, has_colors=False):
         """Stack textures on a base color, and return the color.

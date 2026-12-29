@@ -96,6 +96,9 @@ started from.
     Angle and as level for Slope, as LightWave's manual suggests. It takes angles as
     degrees if a gradient goes beyond half a turn in radians, and it takes the name
     of a weight map from `INAM` or `VMAP`.
+16. An image can wrap in another way across than up, and a Blender image node does
+    the same for both. BlenderLight does one of them with the coordinate. All 16
+    pairs were rendered and compared with the document.
 
 ## Coverage priorities
 
