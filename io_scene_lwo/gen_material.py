@@ -29,6 +29,7 @@ import os
 import bpy
 from mathutils import Euler, Matrix
 
+from . import gradients
 from .patterns import add_pattern, read_pattern
 
 # How each axis of a texture is made from the X, Y and Z of the object, by the
@@ -301,10 +302,15 @@ class _MaterialBuilder:
         value = add_pattern(self, pattern, self._place(texture), (x, z, y), axis)
         return self.math("SUBTRACT", 1.0, value) if texture.nega else value
 
-    def _mask(self, texture):
+    def _mask(self, texture, below):
         """Add an alpha layer, and return how much of the layer below it shows."""
         if texture.type == "IMAP":
             return self._image(texture, False)
+        if texture.type == "GRAD":
+            color, alpha = gradients.add_gradient(self, texture, below, False)
+            if isinstance(color, tuple):
+                color = _clamp(color[0])
+            return self._multiply(color, alpha)
         return self._multiply(self._pattern(texture), _clamp(sum(texture.value) / 3.0))
 
     def _is_supported(self, texture):
@@ -313,6 +319,9 @@ class _MaterialBuilder:
                 return False
             name = os.path.basename(texture.image)
             known = texture.projection in (*_PROJECTIONS, _UV_PROJECTION)
+        elif texture.type == "GRAD":
+            name = f"{getattr(texture.gradient, 'parameter', '')} gradient"
+            known = gradients.is_supported(texture.gradient)
         else:
             name = f"{texture.func or texture.type} texture"
             known = _get_pattern(texture) is not None
@@ -342,19 +351,24 @@ class _MaterialBuilder:
                 continue  # Used by the layer below it.
             self.rows.append([])
             factor = _clamp(texture.opac)
+            below = base if result is None else result
             if texture.type == "IMAP":
                 color = self._image(texture, has_colors)
+            elif texture.type == "GRAD":
+                color, alpha = gradients.add_gradient(self, texture, below, has_colors)
+                factor = self._multiply(alpha, factor)
             else:
                 color = (*texture.value, 1.0)
                 factor = self._multiply(self._pattern(texture), factor)
             if index + 1 < len(textures) and textures[index + 1].opactype == _ALPHA:
                 self.rows.append([])
-                factor = self._multiply(self._mask(textures[index + 1]), factor)
+                mask = self._mask(textures[index + 1], color)
+                factor = self._multiply(mask, factor)
             blend_type = _BLEND_TYPES[texture.opactype]
-            if texture.type == "IMAP" and blend_type == "MIX" and factor == 1.0:
+            is_socket = isinstance(color, bpy.types.NodeSocket)
+            if is_socket and blend_type == "MIX" and factor == 1.0:
                 result = color
             else:
-                below = base if result is None else result
                 result = self._mix(blend_type, factor, below, color)
         return result
 
@@ -367,13 +381,13 @@ class _MaterialBuilder:
         """Add the bumps of the surface, and return the normal or None.
 
         The images share one Bump node. Each pattern has its own, because its height
-        depends on its size.
+        depends on its size. A gradient only changes the layers below it.
         """
         images = []
         groups = [images]
         group = images
         for texture in self.get_textures("BUMP"):
-            if texture.opactype != _ALPHA:
+            if texture.opactype != _ALPHA and texture.type != "GRAD":
                 group = images
                 if texture.type != "IMAP":
                     groups.append(group := [])
@@ -381,7 +395,10 @@ class _MaterialBuilder:
 
         normal = None
         for group in groups:
-            top = next((t for t in reversed(group) if t.opactype != _ALPHA), None)
+            top = None
+            for texture in group:
+                if texture.opactype != _ALPHA and texture.type != "GRAD":
+                    top = texture
             if top is None:
                 continue
             height = self.surf.bump * _IMAGE_HEIGHT

@@ -56,13 +56,18 @@ def layer(index=0, pivot=(0, 0, 0), name="", parent=-1):
     return chunk(b"LAYR", header + struct.pack(">h", parent))
 
 
-def polygons(faces, kind=b"FACE"):
-    return chunk(b"POLS", kind + b"".join(shorts(len(f), *f) for f in faces))
+def polygons(faces, kind=b"FACE", flags=0):
+    return chunk(b"POLS", kind + b"".join(shorts(len(f) | flags, *f) for f in faces))
+
+
+def polygon_tags(kind, tags):
+    """Write a tag for each polygon, or for some of them from a dict."""
+    pairs = tags.items() if isinstance(tags, dict) else enumerate(tags)
+    return chunk(b"PTAG", kind + b"".join(shorts(*pair) for pair in pairs))
 
 
 def surface_tags(tags):
-    pairs = b"".join(shorts(index, tag) for index, tag in enumerate(tags))
-    return chunk(b"PTAG", b"SURF" + pairs)
+    return polygon_tags(b"SURF", tags)
 
 
 def tags(*names):
@@ -82,8 +87,12 @@ def corner_map(kind, name, dimension, values):
     return chunk(b"VMAD", kind + shorts(dimension) + string(name) + data)
 
 
+def clip(index, *blocks):
+    return chunk(b"CLIP", struct.pack(">I", index) + b"".join(blocks))
+
+
 def image(index, path):
-    return chunk(b"CLIP", struct.pack(">I", index) + block(b"STIL", string(path)))
+    return clip(index, block(b"STIL", string(path)))
 
 
 def surface(name, *blocks):
@@ -103,6 +112,20 @@ def procedural(channel, name, parameters, value, *blocks, size=(1, 1, 1), **opti
     function = block(b"FUNC", string(name) + parameters)
     blocks = (place, block(b"VALU", floats(*value)), function, *blocks)
     return texture(channel, 0, *blocks, kind=b"PROC", **options)
+
+
+def gradient(channel, parameter, keys, spans=(), *blocks, item="", end=0.0, **options):
+    """Write a gradient layer. The keys are the input and the RGBA color of each."""
+    blocks = (
+        block(b"PNAM", string(parameter)),
+        block(b"INAM", string(item)),
+        block(b"GRST", floats(0.0)),
+        block(b"GREN", floats(end)),
+        block(b"FKEY", b"".join(floats(place, *color) for place, color in keys)),
+        block(b"IKEY", shorts(*spans)),
+        *blocks,
+    )
+    return texture(channel, 0, *blocks, kind=b"GRAD", **options)
 
 
 def form(kind, *blocks):
@@ -153,6 +176,10 @@ def old_polygons(faces, kind=b"POLS"):
             for detail, detail_number in details:
                 data += shorts(len(detail), *detail) + struct.pack(">h", detail_number)
     return chunk(kind, data)
+
+
+def old_curve(points, number, flags=0):
+    return chunk(b"CRVS", shorts(len(points), *points, number, flags))
 
 
 def old_layer(number, active=True, name="noname"):

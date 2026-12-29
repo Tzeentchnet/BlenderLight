@@ -220,7 +220,7 @@ def _find_doubled_polygons(layer_data):
     return doubled
 
 
-def _create_mesh(name, points, polygons, doubled=frozenset()):
+def _create_mesh(name, points, polygons, doubled=frozenset(), curves=()):
     coordinates = np.asarray(points, dtype=np.float32)
     if coordinates.size == 0:
         coordinates = coordinates.reshape((0, 3))
@@ -228,7 +228,9 @@ def _create_mesh(name, points, polygons, doubled=frozenset()):
         raise ValueError(f"Layer {name!r} has invalid point data")
 
     referenced_vertices = np.fromiter(
-        chain.from_iterable(polygon for polygon in polygons if len(polygon) >= 2),
+        chain.from_iterable(
+            polygon for polygon in chain(polygons, curves) if len(polygon) >= 2
+        ),
         dtype=np.int64,
     )
     if referenced_vertices.size and (
@@ -271,6 +273,9 @@ def _create_mesh(name, points, polygons, doubled=frozenset()):
         polygon
         for polygon in polygons
         if len(polygon) == 2 and polygon[0] != polygon[1]
+    ]
+    loose_edges += [
+        edge for curve in curves for edge in zip(curve, curve[1:]) if edge[0] != edge[1]
     ]
 
     polygon_sizes = np.fromiter(
@@ -361,8 +366,20 @@ def _set_materials(mesh, layer_data, lwo, ch, polygon_remap):
     return smoothing_angles
 
 
-def _mark_sharp_edges(mesh, smoothing_angles):
-    """Stop the smoothing at edges that are sharper than the surface allows."""
+def _get_smoothing_groups(mesh, layer_data, polygon_remap):
+    """Return the number of the smoothing group of each face."""
+    groups = np.full(len(mesh.polygons), -1, dtype=np.int32)
+    for polygon_id, group in layer_data.smoothing_groups.items():
+        for face_id in polygon_remap.get(polygon_id, ()):
+            groups[face_id] = group
+    return groups
+
+
+def _mark_sharp_edges(mesh, smoothing_angles, groups):
+    """Stop the smoothing at edges that are sharper than the surface allows.
+
+    It doesn't go from one smoothing group to another one either.
+    """
     if not smoothing_angles.any():
         return
 
@@ -392,7 +409,7 @@ def _mark_sharp_edges(mesh, smoothing_angles):
     limits = np.minimum(smoothing_angles[first], smoothing_angles[second])
     sharp = np.zeros(len(mesh.edges), dtype=np.bool_)
     # The angles are stored as floats, so allow for some rounding.
-    sharp[shared] = angles > limits + 1e-4
+    sharp[shared] = (angles > limits + 1e-4) | (groups[first] != groups[second])
     if sharp.any():
         attribute = mesh.attributes.new(
             name="sharp_edge", type="BOOLEAN", domain="EDGE"
@@ -640,6 +657,31 @@ def _set_custom_normals(
     normal_attribute.data.foreach_set("vector", loop_normals.ravel())
 
 
+def _set_selections(mesh, layer_data, tags, polygon_remap):
+    """Store the parts and the selection sets, to select them by attribute."""
+    faces = {}
+    for tag, polygon_ids in layer_data.parts.items():
+        if tag < len(tags) and tags[tag]:
+            face_ids = faces.setdefault(tags[tag], [])
+            for polygon_id in polygon_ids:
+                face_ids.extend(polygon_remap.get(polygon_id, ()))
+    points = {
+        name: [index for index in point_ids if index < len(mesh.vertices)]
+        for name, point_ids in layer_data.point_sets.items()
+        if name
+    }
+    for domain, count, selections in (
+        ("FACE", len(mesh.polygons), faces),
+        ("POINT", len(mesh.vertices), points),
+    ):
+        for name, indices in selections.items():
+            if indices:
+                selected = np.zeros(count, dtype=np.bool_)
+                selected[indices] = True
+                attribute = mesh.attributes.new(name=name, type="BOOLEAN", domain=domain)
+                attribute.data.foreach_set("value", selected)
+
+
 def _set_edge_creases(mesh, edge_weights):
     if not edge_weights:
         return
@@ -801,6 +843,7 @@ def _build_objects(lwo, ch):
             layer_data.pnts,
             layer_data.pols,
             _find_doubled_polygons(layer_data),
+            layer_data.curves,
         )
 
         ob = bpy.data.objects.new(layer_data.name, me)
@@ -820,7 +863,8 @@ def _build_objects(lwo, ch):
         smoothing_angles = _set_materials(me, layer_data, lwo, ch, polygon_remap)
         add_subd = layer_data.has_subds and ch.add_subd_mod
         if not add_subd:  # The edges aren't sharp once they are subdivided.
-            _mark_sharp_edges(me, smoothing_angles)
+            groups = _get_smoothing_groups(me, layer_data, polygon_remap)
+            _mark_sharp_edges(me, smoothing_angles, groups)
         if projected_surfs.intersection(
             lwo.tags[tag_index] for tag_index in layer_data.surf_tags
         ):
@@ -869,8 +913,12 @@ def _build_objects(lwo, ch):
             polygon_sizes,
             polygon_remap,
         )
+        _set_selections(me, layer_data, lwo.tags, polygon_remap)
         print(f"{int(np.count_nonzero(polygon_sizes > 4))} native NGONs")
         me.update()
+        # Damaged files can have coordinates and weights that aren't numbers.
+        if me.validate():
+            print(f"WARNING: {me.name} had invalid data, which is repaired")
 
         # Unfortunately we can't exlude certain faces from the subdivision.
         if add_subd:

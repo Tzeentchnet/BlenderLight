@@ -35,6 +35,7 @@ started from.
 | Reference | Coverage and useful details | License/status |
 |---|---|---|
 | [LightWave SDK file formats](https://docs.lightwave3d.com/2025/sdk-file-formats.html) and [object format overview](https://docs.lightwave3d.com/2026/lightwave-object-format.html) | Authoritative EA-IFF basis, LWO2 specification, and LWO3's 32-bit nested `FORM` structure | Official documentation |
+| [LWO2 object format](https://www.randelshofer.ch/animations/anims/ernie_wright/mywebpages.comcast.net/erniew/lwsdk/docs/filefmts/lwo2.html) | Every chunk and block of LWO2, including gradients, curves, and polygon tags | Copy of the document from 2001 in the LightWave SDK |
 | [LightWave 5 object format](https://www.oocities.org/tokyo/9996/fmtlwob.html), [older `LWOB` text](http://www.martinreddy.net/gfx/3d/LWOB.txt), and [`LWLO` text](http://www.martinreddy.net/gfx/3d/LWLO.txt) | The surface blocks, their default values, and the layers of objects from before LightWave 6 | Copies of NewTek's documents |
 | [Three.js LWOLoader](https://github.com/mrdoob/three.js/tree/dev/examples/jsm/loaders/lwo) | Separate LWO2/LWO3 parsers; nested forms, layers, UVs, morphs, clips, LWO3 node entries, and material conversion | MIT; loader deprecated since Three.js r185 but parser remains a valuable reference |
 | [Assimp LWO importer](https://github.com/assimp/assimp/tree/master/code/AssetLib/LWO) | Mature LWOB/LWO2 loader with LWO3 surface, clip, envelope, and nodal entry points; extensive public LWO fixture corpus | BSD 3-Clause-style Assimp license |
@@ -86,13 +87,23 @@ started from.
 13. The rules for old files were also checked with layered LightWave 5 objects
     that can't be shared. Apart from doubled polygons, every face, surface, and
     layer of them is imported.
+14. Tags and corner maps belong to the last `POLS` chunk before them, also if its
+    polygons are curves, metaballs, or bones. They must not go to the faces before
+    those.
+15. No sample file has a gradient. The keys, and the way that colors change between
+    them, follow the LWO2 document, and rendered colors were compared with it.
+    Three things are not documented. BlenderLight takes 0 as the edge for Incidence
+    Angle and as level for Slope, as LightWave's manual suggests. It takes angles as
+    degrees if a gradient goes beyond half a turn in radians, and it takes the name
+    of a weight map from `INAM` or `VMAP`.
 
 ## Coverage priorities
 
 1. Translate LWO3 node connections, starting with an Image node that is connected
    to the material. No fixture has one yet, so this needs a sample file first.
-2. Add gradients and envelopes. Upstream has gradients that recolor an image. The
-   two fixtures with a gradient node have nothing connected to its input.
-3. Extend polygon-tag handling for parts and selection sets.
+2. Check gradients with a file from LightWave, see the findings above. Gradient
+   nodes of LWO3 are a separate kind. Upstream has the ones that recolor an image,
+   and the two fixtures with such a node have nothing connected to its input.
+3. Add envelopes, at least their value at the first frame.
 4. Evaluate LightWave scene (`.lws`) import and object export separately from
    object import. Upstream has both.

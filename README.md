@@ -20,12 +20,17 @@ the commonly used geometry and material portions of LWO3.
   by planar, cylindrical, spherical, or cubic projection
 - Procedural textures: Fractal Noise, Fractal Bumps, Turbulence, Crumple, Crust,
   Grid, Wood, and Value
+- Gradients by Previous Layer, Incidence Angle, Slope, Distance to Camera, and
+  Weight Map
 - Reflections, also of a reflection image, and bumps that fit the texture's size
 - Images found by name in the folders around the object, also when the file has
   the path of another computer
 - Point and discontinuous UV maps
 - RGB/RGBA color attributes
-- Weight maps, relative and absolute morphs, edge creases, and custom normals
+- Weight maps, relative and absolute morphs, edge creases, smoothing groups, and
+  custom normals
+- Parts and point selection sets as boolean attributes, for **Select > Select by
+  Attribute** in Edit Mode
 - Skelegon-to-armature conversion
 - Import of several files at once, from the file browser or by drag-and-drop of
   `.lwo`, `.lwo2`, and `.lwo3`
@@ -98,13 +103,14 @@ The same validation runs in GitHub Actions on Windows and Linux.
 ## Current limitations
 
 - LightWave scene (`.lws`) files are not imported.
-- Envelopes, gradients, shader plugins, and other procedural textures are left
-  out. Blender's noise has the same size and detail as LightWave's, but not the
-  same shapes.
+- Envelopes, shader plugins, and other procedural textures are left out. Blender's
+  noise has the same size and detail as LightWave's, but not the same shapes.
+- Gradients that depend on lights, bumps, or other objects are left out.
+- Only the first image of an image sequence is used.
 - LWO3 materials are read from the material node and the image layers in it.
   Other nodes, such as an Image node connected to the material, are not
   translated.
-- Curves of `LWOB` and `LWLO` objects are left out.
+- Curves become straight edges between their points, and metaballs are left out.
 - The contrast of noise and the height of bumps are estimates.
 
 ## Credits and license

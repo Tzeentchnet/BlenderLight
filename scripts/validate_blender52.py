@@ -341,6 +341,231 @@ def validate_bumps_and_reflections(folder):
     require(surface.type == "ADD_SHADER", "the reflection is not used")
 
 
+def validate_gradients(folder):
+    red, green, blue = ((1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1))
+    colors = ((0, red), (45, green), (90, blue))
+    radians = [(math.radians(angle), color) for angle, color in colors]
+    weights = ((0, red), (0.5, green), (0.5, blue), (1, red))
+    see_through = ((0, (1, 1, 1, 0)), (1, (1, 1, 1, 1)))
+    amount = ((0, (0.5, 0, 0, 1)), (1, (2, 0, 0, 1)))
+    write_image(folder, "used.png")
+    picture = lwo.texture(b"BUMP", 1, lwo.block(b"PROJ", lwo.shorts(0)))
+
+    def write(channel, parameter, keys, spans=(), **options):
+        return lwo.gradient(channel, parameter, keys, spans, **options)
+
+    surfaces = {
+        "Degrees": write(b"COLR", "Incidence Angle", colors, (0, 1, 1), end=90),
+        "Radians": write(b"COLR", "Slope", radians, (0, 2, 2), end=math.pi / 2),
+        "Weights": write(b"COLR", "Weight Map", weights, (0, 0, 2, 1), item="Mask"),
+        "Below": write(b"COLR", "Previous Layer", see_through),
+        "Value": write(b"LUMI", "Distance to Camera", amount),
+        "Bump": picture
+        + write(b"BUMP", "Previous Layer", see_through, ordinal=b"\x90"),
+        "Scene": write(b"COLR", "Distance to Object", colors, item="Null"),
+        "Nothing": write(b"COLR", "Slope", ()),
+    }
+    obj = import_synthetic(
+        folder,
+        "gradients.lwo",
+        b"LWO2",
+        lwo.tags(*surfaces),
+        lwo.points(lwo.SQUARE * len(surfaces)),
+        lwo.polygons([range(4 * i, 4 * i + 4) for i in range(len(surfaces))]),
+        lwo.surface_tags(range(len(surfaces))),
+        lwo.image(1, "used.png"),
+        *(lwo.surface(name, block) for name, block in surfaces.items()),
+    )
+
+    def nodes_of(name, node_type):
+        nodes = obj.data.materials[name].node_tree.nodes
+        return [node for node in nodes if node.type == node_type]
+
+    def ramp_of(name):
+        (node,) = nodes_of(name, "VALTORGB")
+        return node
+
+    # Smooth between the keys, for angles in either unit
+    ramp = ramp_of("Degrees").color_ramp
+    require(ramp.interpolation == "EASE", f"spline spans are {ramp.interpolation}")
+    require(close(ramp.evaluate(0.125), (0.84375, 0.15625, 0, 1)), "spline color")
+    require(any(n.operation == "DEGREES" for n in nodes_of("Degrees", "MATH")), "unit")
+    require(
+        not any(n.operation == "DEGREES" for n in nodes_of("Radians", "MATH")),
+        "radians are used as degrees",
+    )
+    ramp = ramp_of("Radians").color_ramp
+    require(ramp.interpolation == "CONSTANT", f"steps are {ramp.interpolation}")
+    require(close(ramp.evaluate(0.4), red), "a step doesn't hold the color")
+    require(close(ramp.evaluate(0.998), blue), "the last step is too late")
+
+    # Different spans, and two colors at one place
+    node = ramp_of("Weights")
+    ramp = node.color_ramp
+    require(ramp.interpolation == "LINEAR", f"mixed spans are {ramp.interpolation}")
+    for place, color in (
+        (0.25, (0.5, 0.5, 0, 1)),
+        (0.499, (0.002, 0.998, 0, 1)),
+        (0.501, blue),
+        (0.625, (0.15625, 0, 0.84375, 1)),
+        (1.0, red),
+    ):
+        found = ramp.evaluate(place)
+        require(
+            all(abs(a - b) < 0.01 for a, b in zip(found, color)),
+            f"the color at {place} is {tuple(found)}",
+        )
+    (weights_node,) = nodes_of("Weights", "ATTRIBUTE")
+    require(weights_node.attribute_name == "Mask", "weight map of a gradient")
+
+    require(used_mixes(nodes_of("Below", "MIX")), "the opacity of keys is not used")
+    ramp = ramp_of("Value").color_ramp
+    require(close(ramp.evaluate(1.0)[:3], (2, 2, 2)), "a value has a color")
+    socket = shader_of(obj.data.materials["Value"]).inputs["Emission Strength"]
+    require(socket.is_linked, "the gradient of a value is not used")
+    (bump,) = nodes_of("Bump", "BUMP")
+    require(bump.inputs["Height"].is_linked, "bumps with a gradient are not used")
+    require(nodes_of("Bump", "TEX_IMAGE") and ramp_of("Bump"), "bumps lost a layer")
+    for name in ("Scene", "Nothing"):
+        require(not nodes_of(name, "VALTORGB"), f"{name} has a gradient")
+
+
+    blocks = (
+        lwo.chunk(b"PNAM", lwo.string("Slope")),
+        lwo.chunk(b"FKEY", b"".join(lwo.floats(at, *color) for at, color in colors)),
+    )
+    layer = lwo.new_layer(*blocks, size=(1, 1, 1), kind=b"GRAD")
+    obj = import_synthetic(
+        folder,
+        "new_gradient.lwo",
+        b"LWO3",
+        lwo.tags("New"),
+        lwo.points(lwo.SQUARE),
+        lwo.polygons([(0, 1, 2, 3)]),
+        lwo.surface_tags([0]),
+        lwo.new_surface("New", lwo.new_entry("Color", 1.0, layer)),
+    )
+    ramp = ramp_of("New").color_ramp
+    require(close(ramp.evaluate(0.25), (0.5, 0.5, 0, 1)), "LWO3 gradient")
+
+
+def validate_other_polygons(folder):
+    """Curves become edges, and their tags and maps don't change the faces."""
+    coordinates = [(x, 0, z) for x in range(4) for z in range(2)]
+    faces = [(0, 1, 3, 2), (2, 3, 5, 4)]
+    uvs = {(0, 0): (0.25, 0.5)}
+    obj = import_synthetic(
+        folder,
+        "curves.lwo",
+        b"LWO2",
+        lwo.tags("Face", "Curve"),
+        lwo.points(coordinates),
+        lwo.point_map(b"TXUV", "UV", 2, {0: (0.0, 0.0)}),
+        lwo.polygons(faces),
+        lwo.surface_tags([0, 0]),
+        lwo.corner_map(b"TXUV", "UV", 2, uvs),
+        # The first point only bends the curve.
+        lwo.polygons([(0, 4, 6, 7)], b"CURV", 0x0400),
+        lwo.surface_tags([1]),
+        lwo.corner_map(b"TXUV", "UV", 2, {(0, 0): (0.75, 0.5)}),
+        lwo.polygons([(5,)], b"MBAL"),
+        lwo.surface_tags([1]),
+        lwo.surface("Face"),
+        lwo.surface("Curve"),
+    )
+    mesh = obj.data
+    names = {mesh.materials[face.material_index].name for face in mesh.polygons}
+    require(names == {"Face"}, f"the faces have the surfaces {names}")
+    corners = {tuple(loop.uv) for loop in mesh.uv_layers["UV"].data}
+    require((0.25, 0.5) in corners, "the UV map of the faces is lost")
+    require((0.75, 0.5) not in corners, "the UV map of a curve is on a face")
+    loose = {tuple(sorted(edge.vertices)) for edge in mesh.edges if edge.is_loose}
+    require(loose == {(4, 6), (6, 7)}, f"the edges of the curve are {loose}")
+
+    obj = import_synthetic(
+        folder,
+        "old_curves.lwo",
+        b"LWOB",
+        lwo.chunk(b"SRFS", lwo.string("Face")),
+        lwo.points(coordinates),
+        lwo.old_polygons([(faces[0], 1, ())]),
+        lwo.old_curve((4, 5, 7, 6), 1, 2),
+        lwo.old_surface("Face"),
+    )
+    edges = obj.data.edges
+    loose = {tuple(sorted(edge.vertices)) for edge in edges if edge.is_loose}
+    require(loose == {(4, 5), (5, 7)}, f"the edges of the LWOB curve are {loose}")
+
+
+def validate_selections(folder):
+    """Parts, selection sets and smoothing groups."""
+    points = [(x, 0, z) for x in range(4) for z in range(2)]
+    faces = [(0, 1, 3, 2), (2, 3, 5, 4), (4, 5, 7, 6)]
+    obj = import_synthetic(
+        folder,
+        "selections.lwo",
+        b"LWO2",
+        lwo.tags("Smooth", "Hull", "Wing"),
+        lwo.points(points),
+        lwo.point_map(b"PICK", "Corners", 0, {0: (), 7: ()}),
+        lwo.polygons(faces),
+        lwo.surface_tags([0, 0, 0]),
+        lwo.polygon_tags(b"PART", {0: 1, 1: 1, 2: 2}),
+        lwo.polygon_tags(b"SMGP", {0: 1, 1: 1, 2: 2}),
+        lwo.surface("Smooth", lwo.block(b"SMAN", lwo.floats(1.0))),
+    )
+    mesh = obj.data
+    for name, domain, expected in (
+        ("Hull", "FACE", [0, 1]),
+        ("Wing", "FACE", [2]),
+        ("Corners", "POINT", [0, 7]),
+    ):
+        attribute = mesh.attributes.get(name)
+        require(attribute is not None, f"{name} is not in the mesh")
+        require(attribute.domain == domain, f"{name} is on a {attribute.domain}")
+        found = [index for index, item in enumerate(attribute.data) if item.value]
+        require(found == expected, f"{name} has {found}")
+    sharp = [tuple(sorted(e.vertices)) for e in mesh.edges if e.use_edge_sharp]
+    require(sharp == [(4, 5)], f"the edges between smoothing groups are {sharp}")
+
+
+def validate_clips(folder):
+    """Clips that aren't one still image."""
+    for name in ("still.png", "run_007.png", "colors.png"):
+        write_image(folder, name)
+    sequence = struct.pack(">BBhHhh", 3, 0, 0, 0, 7, 9)
+    sequence += lwo.string("run_") + lwo.string(".png")
+    clips = {
+        "still.png": lwo.block(b"STIL", lwo.string("still.png")),
+        "copy": lwo.block(b"XREF", struct.pack(">I", 1) + lwo.string("copy")),
+        "run_007.png": lwo.block(b"ISEQ", sequence),
+        "colors.png": lwo.block(b"STCC", lwo.shorts(0, 9) + lwo.string("colors.png")),
+    }
+    path = lwo.write(
+        Path(folder, "clips.lwo"),
+        b"LWO2",
+        lwo.points(lwo.SQUARE),
+        lwo.polygons([(0, 1, 2, 3)]),
+        *(lwo.clip(index, data) for index, data in enumerate(clips.values(), 1)),
+    )
+    parsed = lwoObject(str(path))
+    parsed.read(reset_importer())
+    expected = ["still.png", "still.png", "run_007.png", "colors.png"]
+    require(list(parsed.clips.values()) == expected, f"clips are {parsed.clips}")
+    require(not parsed.resolve_clips(), "an image of a clip is not found")
+
+    # A clip that can't be used only leaves out the image.
+    movie = lwo.form(b"CLIP", lwo.value(struct.pack(">I", 1)), lwo.form(b"ANIM"))
+    import_synthetic(
+        folder,
+        "movie.lwo",
+        b"LWO3",
+        lwo.points(lwo.SQUARE),
+        lwo.polygons([(0, 1, 2, 3)]),
+        movie,
+    )
+
+
 def validate_missing_image_prompt():
     prompts = []
     original_prompt = io_scene_lwo._prompt_for_images
@@ -667,6 +892,7 @@ def validate_materials(folder):
         lwo.surface(
             "Glass",
             lwo.block(b"TRAN", lwo.floats(0.5)),
+            lwo.block(b"VERS", b"odd"),  # Followed by a byte that isn't counted
             lwo.block(b"DIFF", lwo.floats(0.25)),
             lwo.block(b"RIND", lwo.floats(1.0)),
         ),
@@ -783,6 +1009,25 @@ def validate_tolerance(folder):
         raise RuntimeError("a broken file was imported")
 
 
+def validate_broken_numbers(folder):
+    nan = math.nan
+    obj = import_synthetic(
+        folder,
+        "nan.lwo",
+        b"LWO2",
+        lwo.points([*lwo.SQUARE[:3], (nan, 0, math.inf)]),
+        lwo.point_map(b"TXUV", "UV", 2, {0: (nan, 0.5)}),
+        lwo.point_map(b"WGHT", "Weight", 1, {1: (nan,)}),
+        lwo.polygons([(0, 1, 2, 3)]),
+    )
+    mesh = obj.data
+    values = [value for vertex in mesh.vertices for value in vertex.co]
+    values += [value for loop in mesh.uv_layers["UV"].data for value in loop.uv]
+    values += [group.weight for vertex in mesh.vertices for group in vertex.groups]
+    require(all(map(math.isfinite, values)), "values that aren't numbers are used")
+    require(len(mesh.polygons) == 1, "the face is lost")
+
+
 def validate_doubled_polygons(folder):
     def faces(surfaces):
         obj = import_synthetic(
@@ -878,7 +1123,12 @@ def main():
             ("LWO3 texture layers", in_folder(validate_new_texture_layers)),
             ("procedural patterns", in_folder(validate_patterns)),
             ("bumps and reflections", in_folder(validate_bumps_and_reflections)),
+            ("gradients", in_folder(validate_gradients)),
+            ("curves and metaballs", in_folder(validate_other_polygons)),
+            ("parts and selection sets", in_folder(validate_selections)),
+            ("image clips", in_folder(validate_clips)),
             ("unusual files", in_folder(validate_tolerance)),
+            ("broken numbers", in_folder(validate_broken_numbers)),
             ("doubled polygons", in_folder(validate_doubled_polygons)),
             ("image search", in_folder(validate_image_search)),
         )

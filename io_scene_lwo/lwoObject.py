@@ -65,6 +65,7 @@ class _obj_layer(_lwo_base):
         "parent_index",
         "pivot",
         "pols",
+        "curves",
         "bones",
         "bone_names",
         "bone_rolls",
@@ -78,6 +79,9 @@ class _obj_layer(_lwo_base):
         "morphs",
         "edge_weights",
         "surf_tags",
+        "parts",
+        "smoothing_groups",
+        "point_sets",
         "has_subds",
         "hidden",
     )
@@ -88,6 +92,7 @@ class _obj_layer(_lwo_base):
         self.parent_index = -1
         self.pivot = [0, 0, 0]
         self.pols = []
+        self.curves = []
         self.bones = []
         self.bone_names = {}
         self.bone_rolls = {}
@@ -101,6 +106,9 @@ class _obj_layer(_lwo_base):
         self.morphs = {}
         self.edge_weights = {}
         self.surf_tags = {}
+        self.parts = {}  # The polygons by tag
+        self.smoothing_groups = {}  # The tag by polygon
+        self.point_sets = {}  # The points by name
         self.has_subds = False
         self.hidden = False  # Built, but not shown
 
@@ -194,6 +202,19 @@ class _obj_surf(_lwo_base):
                 texture.lwoprint(indent=1)
 
 
+class _gradient(_lwo_base):
+    """The colors that a gradient layer gives to the values of its input."""
+
+    __slots__ = ("parameter", "item", "end", "keys", "spans")
+
+    def __init__(self):
+        self.parameter = ""  # What the input is
+        self.item = ""  # The weight map or scene item that the input is from
+        self.end = 0.0  # The last input that LightWave shows
+        self.keys = []  # The input and RGBA color of each, sorted by input
+        self.spans = []  # How the colors change before each key, see _SPANS
+
+
 class _surf_texture(_lwo_base):
     __slots__ = (
         "opac",
@@ -215,6 +236,7 @@ class _surf_texture(_lwo_base):
         "parameters",
         "value",
         "amplitude",
+        "gradient",
         "image",
         "nega",
     )
@@ -242,6 +264,7 @@ class _surf_texture(_lwo_base):
         self.parameters = b""
         self.value = (0.0, 0.0, 0.0)
         self.amplitude = None  # How high the bumps are
+        self.gradient = None
         self.image = None
         self.nega = None
 
@@ -459,6 +482,17 @@ def read_colmap(col_bytes, object_layers):
         object_layers[-1].colmaps[name] = dict(PointMap=colors)
 
 
+def read_point_set(set_bytes, layer):
+    """Read a selection set, a map that has points and no values."""
+    name, name_len = read_lwostring(set_bytes[2:])
+    offset = 2 + name_len
+    points = layer.point_sets.setdefault(name, [])
+    while offset < len(set_bytes):
+        point, size = read_vx(set_bytes[offset : offset + 4])
+        offset += size
+        points.append(point)
+
+
 def read_normmap(norm_bytes, object_layers):
     """Read vertex normal maps."""
     chunk_len = len(norm_bytes)
@@ -635,6 +669,41 @@ def read_normal_vmad(norm_bytes, object_layers, last_pols_count):
         )
 
 
+# The flags of a curve, in the number of its points. The first or last point only
+# bends the curve, which doesn't reach it.
+_CURVE_CONTROLS = (0x0400, 0x0800)
+
+
+def _add_curve(layer, points, bends_start, bends_end):
+    layer.curves.append(points[bool(bends_start) : len(points) - bool(bends_end)])
+
+
+def read_curves(curve_bytes, layer):
+    """Read the curves of an LWO2 file."""
+    offset = 0
+    while offset < len(curve_bytes):
+        (count,) = struct.unpack(">H", curve_bytes[offset : offset + 2])
+        offset += 2
+        points = []
+        for _ in range(count & 0x03FF):
+            point, size = read_vx(curve_bytes[offset : offset + 4])
+            offset += size
+            points.append(point)
+        _add_curve(layer, points, *(count & control for control in _CURVE_CONTROLS))
+
+
+def read_curves_5(curve_bytes, layer):
+    """Read the curves of an LWOB file. Their surface isn't visible."""
+    offset = 0
+    while offset < len(curve_bytes):
+        (count,) = struct.unpack(">H", curve_bytes[offset : offset + 2])
+        end = offset + 2 + 2 * count
+        points = list(struct.unpack(f">{count}H", curve_bytes[offset + 2 : end]))
+        _, flags = struct.unpack(">hH", curve_bytes[end : end + 4])
+        offset = end + 4
+        _add_curve(layer, points, flags & 1, flags & 2)
+
+
 def read_pols(pol_bytes, object_layers):
     """Read the layer's polygons, each one is just a list of point indexes."""
     print(f"\tReading Layer ({object_layers[-1].name}) Polygons")
@@ -697,6 +766,7 @@ def read_bones(bone_bytes, lwo):
 
     while offset < bones_count:
         (pnts_count,) = struct.unpack(">H", bone_bytes[offset : offset + 2])
+        pnts_count &= 0x03FF
         offset += 2
         all_bone_pnts = []
         for j in range(pnts_count):
@@ -727,49 +797,63 @@ def read_bone_tags(tag_bytes, lwo, type):
         bone_dict[pid] = lwo.tags[tid]
 
 
-def read_surf_tags(tag_bytes, object_layers, last_pols_count):
-    """Read the list of PolyIDs and tag indexes."""
-    print(f"\tReading Layer ({object_layers[-1].name}) Surface Assignments")
+def _iter_polygon_tags(tag_bytes, layer, last_pols_count):
+    """Yield the polygons of a PTAG chunk, each with the index of its tag."""
+    # The numbers start at the last polygons that were read.
+    first = len(layer.pols) - last_pols_count
     offset = 0
-    chunk_len = len(tag_bytes)
-
-    # Read in the PolyID/Surface Index pairs.
-    abs_pid = len(object_layers[-1].pols) - last_pols_count
-    if 0 == len(object_layers[-1].pols):
-        return
-    if abs_pid < 0:
-        raise Exception(
-            len(object_layers[-1].pols), last_pols_count, object_layers[-1].pols
-        )
-    while offset < chunk_len:
-        pid, pid_len = read_vx(tag_bytes[offset : offset + 4])
-        offset += pid_len
-        (sid,) = struct.unpack(">H", tag_bytes[offset : offset + 2])
+    while offset < len(tag_bytes):
+        polygon, size = read_vx(tag_bytes[offset : offset + 4])
+        offset += size
+        (tag,) = struct.unpack(">H", tag_bytes[offset : offset + 2])
         offset += 2
-        if sid not in object_layers[-1].surf_tags:
-            object_layers[-1].surf_tags[sid] = []
-        object_layers[-1].surf_tags[sid].append(pid + abs_pid)
+        yield first + polygon, tag
+
+
+def read_surf_tags(tag_bytes, object_layers, last_pols_count):
+    """Read which polygons have each surface."""
+    layer = object_layers[-1]
+    print(f"\tReading Layer ({layer.name}) Surface Assignments")
+    for polygon, tag in _iter_polygon_tags(tag_bytes, layer, last_pols_count):
+        layer.surf_tags.setdefault(tag, []).append(polygon)
+
+
+def read_part_tags(tag_bytes, layer, last_pols_count):
+    """Read which polygons are in each part."""
+    for polygon, tag in _iter_polygon_tags(tag_bytes, layer, last_pols_count):
+        layer.parts.setdefault(tag, []).append(polygon)
+
+
+def read_smoothing_tags(tag_bytes, layer, last_pols_count):
+    """Read the smoothing group of each polygon."""
+    layer.smoothing_groups.update(_iter_polygon_tags(tag_bytes, layer, last_pols_count))
 
 
 def read_clip(clip_bytes, lwo):
-    """Read an LWO2 texture clip path."""
+    """Read the path of the image of an LWO2 clip.
+
+    Of an image sequence this is the first image.
+    """
     if len(clip_bytes) < 4:
         raise ValueError("Truncated LWO2 CLIP chunk")
 
-    c_id = struct.unpack(">L", clip_bytes[0:4])[0]
-    offset = 4
-    while offset + 6 <= len(clip_bytes):
-        subchunk_name = clip_bytes[offset : offset + 4]
-        subchunk_len = struct.unpack(">H", clip_bytes[offset + 4 : offset + 6])[0]
-        offset += 6
-        end = offset + subchunk_len
-        if end > len(clip_bytes):
-            raise ValueError("Truncated LWO2 CLIP subchunk")
-        if subchunk_name == b"STIL":
-            orig_path, _ = read_lwostring(clip_bytes[offset:end])
-            lwo.clips[c_id] = orig_path
+    (index,) = struct.unpack(">L", clip_bytes[:4])
+    for name, data in _iter_lwo2_blocks(clip_bytes[4:]):
+        path = None
+        if name in (b"STIL", b"ANIM"):
+            path, _ = read_lwostring(data)
+        elif name == b"STCC":  # A still with colors that change
+            path, _ = read_lwostring(data[4:])
+        elif name == b"ISEQ":
+            digits, _, _, _, start, _ = struct.unpack(">BBhHhh", data[:10])
+            prefix, size = read_lwostring(data[10:])
+            suffix, _ = read_lwostring(data[10 + size :])
+            path = f"{prefix}{start:0{digits}d}{suffix}"
+        elif name == b"XREF":  # A copy of another clip
+            path = lwo.clips.get(struct.unpack(">L", data[:4])[0])
+        if path is not None:
+            lwo.clips[index] = path
             return
-        offset = end + (subchunk_len & 1)
 
 
 def _iter_lwo3_blocks(data):
@@ -885,6 +969,32 @@ def _read_texture_value(data):
     return struct.unpack(">f", data[:4]) * 3 if len(data) >= 4 else (0.0, 0.0, 0.0)
 
 
+# How the colors of a gradient change
+SPAN_LINEAR, SPAN_SPLINE, SPAN_STEP = _SPANS = range(3)
+_GRADIENT_BLOCKS = {b"PNAM", b"INAM", b"VMAP", b"GREN", b"FKEY", b"IKEY"}
+
+
+def _read_gradient(blocks):
+    """Return a gradient. The blocks are by name, and any can be missing."""
+    gradient = _gradient()
+    gradient.parameter, _ = read_lwostring(blocks.get(b"PNAM", b"\0"))
+    gradient.item, _ = read_lwostring(blocks.get(b"INAM", b"\0"))
+    if not gradient.item:
+        gradient.item, _ = read_lwostring(blocks.get(b"VMAP", b"\0"))
+    if len(blocks.get(b"GREN", b"")) >= 4:
+        (gradient.end,) = struct.unpack(">f", blocks[b"GREN"][:4])
+
+    data = blocks.get(b"FKEY", b"")
+    keys = list(struct.iter_unpack(">5f", data[: len(data) // 20 * 20]))
+    data = blocks.get(b"IKEY", b"")
+    spans = [span for (span,) in struct.iter_unpack(">H", data[: len(data) // 2 * 2])]
+    spans += [SPAN_LINEAR] * (len(keys) - len(spans))
+    pairs = sorted(zip(keys, spans), key=lambda pair: pair[0][0])
+    gradient.keys = [(key[0], key[1:]) for key, _ in pairs]
+    gradient.spans = [span if span in _SPANS else SPAN_LINEAR for _, span in pairs]
+    return gradient
+
+
 def _read_lwo3_texture(layer_data, channel):
     """Read one texture layer, a BLOK. Return None if it has no image."""
     blocks = _read_lwo3_layer_blocks(layer_data)
@@ -902,6 +1012,8 @@ def _read_lwo3_texture(layer_data, channel):
     if blocks.get(b"FUNC"):
         texture.func, name_len = read_lwostring(blocks[b"FUNC"])
         texture.parameters = blocks[b"FUNC"][name_len:]
+    if kind == b"GRAD":
+        texture.gradient = _read_gradient(blocks)
     texture.value = _read_texture_value(blocks.get(b"VALU", b""))
     if len(blocks.get(b"TAMP", b"")) >= 4:
         (texture.amplitude,) = struct.unpack(">f", blocks[b"TAMP"][:4])
@@ -952,8 +1064,11 @@ def read_clip_3(clip_bytes, lwo):
                     image_path, _ = read_lwostring(still_data)
                     break
 
-    if c_id is None or image_path is None:
+    if c_id is None:
         raise ValueError("Malformed LWO3 CLIP form")
+    if image_path is None:
+        print(f"WARNING: clip {c_id} has no still image")
+        return
     lwo.clips[c_id] = image_path
 
 
@@ -1083,7 +1198,10 @@ def read_texture(block_data):
             texture.nega = bool(struct.unpack(">H", data[:2])[0])
 
     repeat = [1.0, 1.0]
+    gradient_blocks = {}
     for name, data in blocks:
+        if name in _GRADIENT_BLOCKS:
+            gradient_blocks[name] = data
         if name == b"IMAG":
             texture.clipid, _ = read_vx(data)
         elif name == b"PROJ":
@@ -1113,7 +1231,31 @@ def read_texture(block_data):
                 if attribute is not None:
                     setattr(texture, attribute, struct.unpack(">fff", place_data[:12]))
     texture.repeat = tuple(repeat)
+    if texture.type == "GRAD":
+        texture.gradient = _read_gradient(gradient_blocks)
     return texture
+
+
+# The blocks of an LWO2 surface that have one value
+_LWO2_VALUES = {
+    b"DIFF": "diff",
+    b"LUMI": "lumi",
+    b"SPEC": "spec",
+    b"REFL": "refl",
+    b"RBLR": "rblr",
+    b"TRAN": "tran",
+    b"RIND": "rind",
+    b"TBLR": "tblr",
+    b"TRNL": "trnl",
+    b"GLOS": "glos",
+    b"SHRP": "shrp",
+    b"BUMP": "bump",
+}
+# The ones that nothing is done with
+_LWO2_UNUSED = {
+    *(b"VERS", b"NODS", b"GVAL", b"NVSK", b"CLRF", b"CLRH", b"ADTR", b"SIDE"),
+    *(b"TROP", b"ALPH", b"BUF1", b"BUF2", b"BUF3", b"BUF4"),
+}
 
 
 def read_surf(surf_bytes, lwo):
@@ -1126,100 +1268,26 @@ def read_surf(surf_bytes, lwo):
     if len(name) != 0:
         surf.name = name
 
-    # We have to read this, but we won't use it...yet.
-    s_name, s_name_len = read_lwostring(surf_bytes[name_len:])
-    offset = name_len + s_name_len
-    block_size = len(surf_bytes)
-    while offset < block_size:
-        (subchunk_name,) = struct.unpack("4s", surf_bytes[offset : offset + 4])
-        offset += 4
-        (subchunk_len,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
-        offset += 2
-
-        # Now test which subchunk it is.
-        if subchunk_name == b"COLR":
-            surf.colr = struct.unpack(">fff", surf_bytes[offset : offset + 12])
-            # Don't bother with any envelopes for now.
-
-        elif subchunk_name == b"DIFF":
-            (surf.diff,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"LUMI":
-            (surf.lumi,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"SPEC":
-            (surf.spec,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"REFL":
-            (surf.refl,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"RBLR":
-            (surf.rblr,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"TRAN":
-            (surf.tran,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"RIND":
-            (surf.rind,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"TBLR":
-            (surf.tblr,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"TRNL":
-            (surf.trnl,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"GLOS":
-            (surf.glos,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"SHRP":
-            (surf.shrp,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"SMAN":
-            (surf.angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
+    surf.source_name, source_len = read_lwostring(surf_bytes[name_len:])
+    for name, data in _iter_lwo2_blocks(surf_bytes[name_len + source_len :]):
+        # Don't bother with any envelopes for now, they come after the value.
+        if name == b"COLR":
+            surf.colr = struct.unpack(">fff", data[:12])
+        elif name in _LWO2_VALUES:
+            setattr(surf, _LWO2_VALUES[name], struct.unpack(">f", data[:4])[0])
+        elif name == b"SMAN":
+            (surf.angle,) = struct.unpack(">f", data[:4])
             surf.smooth = surf.angle > 0.0
-        elif subchunk_name == b"BUMP":
-            (surf.bump,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-
-        elif subchunk_name == b"BLOK":
-            texture = read_texture(surf_bytes[offset : offset + subchunk_len])
+        elif name == b"RFOP":
+            (surf.refl_mode,) = struct.unpack(">H", data[:2])
+        elif name == b"RIMG":
+            surf.refl_clip, _ = read_vx(data)
+        elif name == b"BLOK":
+            texture = read_texture(data)
             if texture is not None:
                 surf.textures.setdefault(texture.channel, []).append(texture)
-        elif subchunk_name == b"VERS":
-            pass
-        elif subchunk_name == b"NODS":
-            pass
-        elif subchunk_name == b"GVAL":
-            pass
-        elif subchunk_name == b"NVSK":
-            pass
-        elif subchunk_name == b"CLRF":
-            pass
-        elif subchunk_name == b"CLRH":
-            pass
-        elif subchunk_name == b"ADTR":
-            pass
-        elif subchunk_name == b"SIDE":
-            pass
-        elif subchunk_name == b"RFOP":
-            (surf.refl_mode,) = struct.unpack(">H", surf_bytes[offset : offset + 2])
-        elif subchunk_name == b"RIMG":
-            surf.refl_clip, _ = read_vx(surf_bytes[offset : offset + subchunk_len])
-        elif subchunk_name == b"TROP":
-            pass
-        elif subchunk_name == b"ALPH":
-            pass
-        elif subchunk_name == b"BUF1":
-            pass
-        elif subchunk_name == b"BUF2":
-            pass
-        elif subchunk_name == b"BUF3":
-            pass
-        elif subchunk_name == b"BUF4":
-            pass
-        else:
-            print(f"Unimplemented SubBlock: {subchunk_name}")
-
-        offset += subchunk_len
+        elif name not in _LWO2_UNUSED:
+            print(f"Unimplemented SubBlock: {name}")
 
     lwo.surfs[surf.name] = surf
 
@@ -1500,7 +1568,9 @@ class lwoObject:
         """Read LWO2 geometry and LWO3's compatible geometry chunks."""
         self.handle_layer = True
         self.last_pols_count = 0
-        self.just_read_bones = False
+        # The maps and tags of polygons belong to the last ones before them, also
+        # if those have a type that isn't read.
+        self.last_pols_are_faces = False
         print(f"Importing LWO: {self.filename}\n{format_name} Format")
 
         while True:
@@ -1541,7 +1611,7 @@ class lwoObject:
                 elif vmap_type == b"NORM":
                     read_normmap(rootchunk.read(), self.layers)
                 elif vmap_type == b"PICK":
-                    rootchunk.skip()  # SKIPPING
+                    read_point_set(rootchunk.read(), self.layers[-1])
                 else:
                     print(f"Skipping vmap_type: {vmap_type}")
                     rootchunk.skip()
@@ -1549,7 +1619,9 @@ class lwoObject:
             elif rootchunk.chunkname == b"VMAD" and self.handle_layer:
                 vmad_type = rootchunk.read(4)
 
-                if vmad_type == b"TXUV":
+                if not self.last_pols_are_faces:
+                    rootchunk.skip()
+                elif vmad_type == b"TXUV":
                     read_uv_vmad(rootchunk.read(), self.layers, self.last_pols_count)
                 elif vmad_type == b"RGB " or vmad_type == b"RGBA":
                     read_color_vmad(rootchunk.read(), self.layers, self.last_pols_count)
@@ -1568,42 +1640,36 @@ class lwoObject:
 
             elif rootchunk.chunkname == b"POLS" and self.handle_layer:
                 face_type = rootchunk.read(4)
-                self.just_read_bones = False
                 # PTCH is LW's Subpatches, SUBD is CatmullClark.
-                if (
-                    face_type == b"FACE" or face_type == b"PTCH" or face_type == b"SUBD"
-                ) and self.handle_layer:
+                self.last_pols_are_faces = face_type in (b"FACE", b"PTCH", b"SUBD")
+                if self.last_pols_are_faces:
                     self.last_pols_count = read_pols(rootchunk.read(), self.layers)
                     if face_type != b"FACE":
                         self.layers[-1].has_subds = True
-                elif face_type == b"BONE" and self.handle_layer:
+                elif face_type == b"BONE":
                     read_bones(rootchunk.read(), self)
-                    self.just_read_bones = True
+                elif face_type == b"CURV":
+                    read_curves(rootchunk.read(), self.layers[-1])
                 else:
                     print(f"Skipping face_type: {face_type}")
                     rootchunk.skip()
 
             elif rootchunk.chunkname == b"PTAG" and self.handle_layer:
-                (tag_type,) = struct.unpack("4s", rootchunk.read(4))
-                if tag_type == b"SURF" and not self.just_read_bones:
-                    # Ignore the surface data if we just read a bones chunk.
-                    read_surf_tags(rootchunk.read(), self.layers, self.last_pols_count)
-
-                elif self.ch.skel_to_arm:
-                    if tag_type == b"BNUP":
-                        read_bone_tags(rootchunk.read(), self, "BNUP")
-                    elif tag_type == b"BONE":
-                        read_bone_tags(rootchunk.read(), self, "BONE")
-                    elif tag_type == b"PART":
-                        rootchunk.skip()  # SKIPPING
-                    elif tag_type == b"COLR":
-                        rootchunk.skip()  # SKIPPING
-                    else:
-                        print(f"Skipping tag: {tag_type}")
-                        rootchunk.skip()
-                else:
-                    print(f"Skipping tag_type: {tag_type}")
-                    rootchunk.skip()
+                tag_type = rootchunk.read(4)
+                tags = rootchunk.read()
+                if tag_type in (b"BNUP", b"BONE"):
+                    if self.ch.skel_to_arm:
+                        read_bone_tags(tags, self, tag_type.decode("ascii"))
+                elif not self.last_pols_are_faces:
+                    pass  # Those of bones, curves and metaballs aren't used.
+                elif tag_type == b"SURF":
+                    read_surf_tags(tags, self.layers, self.last_pols_count)
+                elif tag_type == b"PART":
+                    read_part_tags(tags, self.layers[-1], self.last_pols_count)
+                elif tag_type == b"SMGP":
+                    read_smoothing_tags(tags, self.layers[-1], self.last_pols_count)
+                elif tag_type != b"COLR":
+                    print(f"Skipping tag: {tag_type}")
             elif rootchunk.chunkname == b"SURF":
                 read_surf(rootchunk.read(), self)
             elif rootchunk.chunkname == b"CLIP":
@@ -1659,6 +1725,8 @@ class lwoObject:
             elif rootchunk.chunkname == b"PCHS":
                 self.last_pols_count = read_pols_5(rootchunk.read(), self.layers)
                 self.layers[-1].has_subds = True
+            elif rootchunk.chunkname == b"CRVS" and self.layers:
+                read_curves_5(rootchunk.read(), self.layers[-1])
             elif rootchunk.chunkname == b"SURF":
                 read_surf_5(rootchunk.read(), self)
             else:
