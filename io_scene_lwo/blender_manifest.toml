@@ -15,6 +15,13 @@ blender_version_min = "5.2.0"
 license = [
   "SPDX:GPL-3.0-or-later",
 ]
+copyright = [
+  "2026 Kenneth Peters",
+  "2019-2026 Dave Keeshan",
+  "2019 Douglas Kastle",
+  "2014 Gert De Roost",
+  "2010 Ken Nign",
+]
 
 [permissions]
 files = "Import LWO files and referenced textures from disk"

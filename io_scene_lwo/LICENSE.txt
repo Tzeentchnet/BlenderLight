@@ -1,9 +1,51 @@
 BlenderLight
 Copyright (C) 2026 Kenneth Peters
 
-BlenderLight is distributed under the GNU General Public License, version 3
-or (at your option) any later version. Upstream attribution and permissive
-license notices are preserved in NOTICE.md and LICENSES/MIT.txt.
+BlenderLight is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes without any warranty. The whole license is at the end of this
+file.
+
+BlenderLight began as a fork of blender-import-lwo:
+https://github.com/nangtani/blender-import-lwo
+
+Copyright (C) 2019-2026 Dave Keeshan
+Copyright (C) 2019 Douglas Kastle
+Copyright (C) 2014 Gert De Roost
+Copyright (C) 2010 Ken Nign (Ken9)
+
+At the time of the fork, the source files of blender-import-lwo were under the
+GNU General Public License, version 2 or later, and its repository had the MIT
+license that follows. Some later code is adapted from blender-import-lwo 1.6.0,
+which is under the GNU General Public License, version 3 or later. The source
+files that contain it say so.
+
+===============================================================================
+
+MIT License
+
+Copyright (c) 2019 Douglas Kastle
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
