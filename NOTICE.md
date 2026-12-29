@@ -16,7 +16,13 @@ the BlenderLight fork. BlenderLight is distributed as a combined work under
 GNU GPL version 3 or later, as permitted by those notices and the upstream
 MIT license.
 
-External implementations listed in the
+Some later code is adapted from `nangtani/blender-import-lwo` 1.6.0, which is
+licensed under GNU GPL version 3 or later and is copyright (C) 2019-2026 Dave
+Keeshan: the image search, the image projections, the conversion of glossiness
+to roughness, and the checks for doubled polygons and mirrored normals. The
+source files that contain it say so.
+
+Other external implementations listed in the
 [LightWave handler research](https://github.com/Tzeentchnet/BlenderLight/blob/main/docs/lightwave-handler-research.md)
 were used as behavioral and format references only. Their source code is not
 vendored into BlenderLight.

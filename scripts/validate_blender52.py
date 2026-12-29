@@ -2,21 +2,27 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import math
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import tomllib
 
 import bpy
 from mathutils import Vector
 
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for folder in (ROOT, ROOT / "scripts"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
 import io_scene_lwo  # noqa: E402
 from io_scene_lwo import lwoObject  # noqa: E402
+from io_scene_lwo.find_files import ImageFinder  # noqa: E402
+import synthetic_lwo as lwo  # noqa: E402
 
 
 def clear_scene():
@@ -37,18 +43,28 @@ def fixture_files():
     )
 
 
-def reset_importer(cancel_search):
+def in_folder(check):
+    """Return the check with a temporary folder as its argument."""
+
+    def run():
+        with tempfile.TemporaryDirectory() as folder:
+            check(folder)
+            clear_scene()
+
+    return run
+
+
+def reset_importer():
     clear_scene()
     ch = bpy.types.Scene.ch
     ch.search_paths = []
-    ch.cancel_search = cancel_search
     ch.recursive = True
     ch.images = {}
     return ch
 
 
 def import_fixture(relative_path):
-    reset_importer(cancel_search=True)
+    reset_importer()
 
     path = ROOT / relative_path
     result = bpy.ops.import_scene.lwo(filepath=str(path))
@@ -67,9 +83,13 @@ def require(condition, message):
 
 
 def validate_version():
+    manifest = tomllib.loads(
+        (ROOT / "io_scene_lwo" / "blender_manifest.toml").read_text("utf-8")
+    )
+    version = ".".join(str(part) for part in io_scene_lwo.bl_info["version"])
     require(
-        io_scene_lwo.bl_info["version"] == (2, 0, 0),
-        f"unexpected add-on version {io_scene_lwo.bl_info['version']}",
+        version == manifest["version"],
+        f"bl_info has version {version}, the manifest has {manifest['version']}",
     )
 
 
@@ -182,7 +202,7 @@ def validate_missing_image_prompt():
         with tempfile.TemporaryDirectory() as temp:
             empty = Path(temp, "empty")
             images = Path(temp, "images")
-            objects = Path(temp, "objects")
+            objects = Path(temp, "model")
             for folder in (empty, images, objects):
                 folder.mkdir()
             source = ROOT / "tests" / "basic" / "src" / "LWO2" / "box"
@@ -190,10 +210,10 @@ def validate_missing_image_prompt():
             shutil.copy(source / "cc0.png", images)
 
             def start_import():
-                ch = reset_importer(cancel_search=False)
-                lwo = lwoObject(str(objects / "box1-uv.lwo"))
-                lwo.read(ch)
-                bpy.types.Scene.lwo = lwo
+                ch = reset_importer()
+                pending = lwoObject(str(objects / "box1-uv.lwo"))
+                pending.read(ch)
+                bpy.types.Scene.lwo = pending
 
             def meshes():
                 return [obj for obj in bpy.data.objects if obj.type == "MESH"]
@@ -208,14 +228,346 @@ def validate_missing_image_prompt():
             start_import()
             io_scene_lwo._finish_without_images()
             require(len(meshes()) == 1, "cancelling the prompt lost the import")
-            require(
-                not bpy.types.Scene.ch.cancel_search,
-                "cancelling one prompt disabled later prompts",
-            )
+            require(bpy.types.Scene.lwo is None, "a finished import is still pending")
+
+            start_import()
+            bpy.ops.wm.lwo_open_browser(directory=str(empty), cancel_search=True)
+            require(len(meshes()) == 1, "Cancel Search lost the import")
+            start_import()
+            bpy.ops.wm.lwo_open_browser(directory=str(empty))
+            require(len(prompts) == 2, "Cancel Search disabled later prompts")
             clear_scene()
     finally:
         io_scene_lwo._prompt_for_images = original_prompt
         bpy.types.Scene.lwo = None
+
+
+def import_synthetic(folder, name, kind, *chunks, **options):
+    reset_importer()
+    path = lwo.write(Path(folder, name), kind, *chunks)
+    result = bpy.ops.import_scene.lwo(filepath=str(path), **options)
+    require(result == {"FINISHED"}, f"{name}: operator returned {result}")
+    return next(obj for obj in bpy.data.objects if obj.type == "MESH")
+
+
+def write_image(folder, name):
+    image = bpy.data.images.new(name, 4, 4)
+    image.filepath_raw = str(Path(folder, name))
+    image.file_format = "PNG"
+    image.save()
+
+
+def shader_of(material):
+    return next(node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+
+
+def used_mixes(nodes):
+    """Return the factor of each kind of mix that has an effect on the material."""
+    return {
+        node.blend_type: node.inputs[0].default_value
+        for node in nodes
+        if node.type == "MIX" and any(output.is_linked for output in node.outputs)
+    }
+
+
+def close(value, expected):
+    values = value if hasattr(value, "__len__") else (value,)
+    wanted = expected if hasattr(expected, "__len__") else (expected,)
+    return all(abs(a - b) < 1e-4 for a, b in zip(values, wanted))
+
+
+def validate_old_objects(folder):
+    write_image(folder, "old.png")
+    color = lwo.block(b"COLR", bytes((255, 0, 0, 0)))
+    surfaces = (
+        lwo.old_surface(
+            "A",
+            color,
+            lwo.block(b"GLOS", lwo.shorts(256)),
+            lwo.block(b"CTEX", lwo.string("Planar Image Map")),
+            lwo.block(b"TFLG", lwo.shorts(4)),
+            lwo.block(b"TSIZ", lwo.floats(2, 2, 2)),
+            lwo.block(b"TIMG", lwo.string("old.png")),
+        ),
+        lwo.old_surface(
+            "B",
+            color,
+            lwo.block(b"TFLG", lwo.shorts(4)),
+            lwo.block(b"CTEX", lwo.string("Fractal Noise")),
+            lwo.block(b"TIMG", lwo.string("(none)")),
+            lwo.block(b"LUMI", lwo.shorts(128)),
+        ),
+    )
+    second = [tuple(index + 4 for index in range(4))]
+    obj = import_synthetic(
+        folder,
+        "old.lwo",
+        b"LWOB",
+        lwo.chunk(b"SRFS", lwo.string("A") + lwo.string("B")),
+        lwo.points(lwo.CUBE),
+        lwo.old_polygons([((0, 1, 2, 3), -1, [((0, 1, 2), 2)])]),
+        lwo.old_polygons([(second[0], 2, ())], b"PCHS"),
+        *surfaces,
+    )
+    mesh = obj.data
+    names = [mesh.materials[face.material_index].name for face in mesh.polygons]
+    require(names == ["A", "B", "B"], f"LWOB surfaces are {names}")
+    shader = shader_of(mesh.materials["A"])
+    require(close(shader.inputs["Roughness"].default_value, 2**-1.75), "LWOB gloss")
+    require(shader.inputs["Base Color"].is_linked, "LWOB image is not used")
+    shader = shader_of(mesh.materials["B"])
+    require(
+        close(shader.inputs["Emission Strength"].default_value, 0.5),
+        "values after an image named (none) are lost",
+    )
+
+
+def validate_smoothing(folder):
+    def sharp_edges(angle):
+        obj = import_synthetic(
+            folder,
+            "cube.lwo",
+            b"LWO2",
+            lwo.tags("S"),
+            lwo.layer(),
+            lwo.points(lwo.CUBE),
+            lwo.polygons(lwo.CUBE_FACES),
+            lwo.surface_tags([0] * 6),
+            lwo.surface("S", lwo.block(b"SMAN", lwo.floats(math.radians(angle)))),
+        )
+        require(all(face.use_smooth for face in obj.data.polygons), "cube is not smooth")
+        return sum(edge.use_edge_sharp for edge in obj.data.edges)
+
+    require(sharp_edges(30) == 12, "edges above the smoothing angle are not sharp")
+    require(sharp_edges(95) == 0, "edges below the smoothing angle are sharp")
+
+
+def validate_point_and_corner_maps(folder):
+    pivot = (10, 0, 0)
+    moved = [(x + 10, y, z) for x, y, z in lwo.CUBE]
+    faces = lwo.CUBE_FACES
+    obj = import_synthetic(
+        folder,
+        "maps.lwo",
+        b"LWO2",
+        lwo.layer(pivot=pivot, name="Maps"),
+        lwo.points(moved),
+        lwo.polygons(faces[:1]),
+        lwo.polygons(faces[1:2]),
+        lwo.point_map(b"SPOT", "Absolute", 3, {0: moved[0]}),
+        lwo.point_map(b"MORF", "Relative", 3, {0: (0, 0, 5)}),
+        *(lwo.point_map(b"TXUV", f"UV{i}", 2, {0: (0.5, 0.5)}) for i in range(9)),
+        lwo.point_map(b"RGB ", "UV0", 3, {0: (1, 0, 0)}),
+        # Point 4 of the second block of polygons, where (4, 7) is the next edge.
+        lwo.corner_map(b"WGHT", "Edge Weight", 1, {(4, 0): (1.0,)}),
+        lwo.corner_map(b"NORM", "Normals", 3, {(4, 0): (0, 0.6, -0.8)}),
+    )
+    mesh = obj.data
+    keys = mesh.shape_keys.key_blocks
+    require(all(keys[n].value == 0.0 for n in ("Absolute", "Relative")), "morphs are on")
+    require(close(keys["Absolute"].data[0].co, keys[0].data[0].co), "absolute morph moved")
+    require(close(keys["Relative"].data[0].co, (0, 5, 0)), "relative morph is wrong")
+    require(len(mesh.uv_layers) == 8 and "UV0" in mesh.uv_layers, "UV maps are lost")
+    require(len(mesh.color_attributes) == 1, "color map is lost")
+    creased = [
+        tuple(sorted(edge.vertices))
+        for edge, crease in zip(mesh.edges, mesh.attributes["crease_edge"].data)
+        if crease.value > 0.0
+    ]
+    require(creased == [(4, 7)], f"edge weight is on {creased}")
+    corner = next(i for i in mesh.polygons[1].loop_indices if mesh.loops[i].vertex_index == 4)
+    normal = mesh.attributes["custom_normal"].data[corner].vector
+    require(close(normal, (0, -0.8, 0.6)), f"corner normal is {tuple(normal)}")
+
+
+def validate_materials(folder):
+    write_image(folder, "used.png")
+    size = lwo.block(b"TMAP", lwo.block(b"SIZE", lwo.floats(4, 2, 1) + lwo.shorts(0)))
+    placed = (lwo.block(b"PROJ", lwo.shorts(0)), lwo.block(b"AXIS", lwo.shorts(2)), size)
+    obj = import_synthetic(
+        folder,
+        "materials.lwo",
+        b"LWO2",
+        lwo.tags("Glass", "Images", "Absent"),
+        lwo.layer(pivot=(3, 0, 0), name="Materials"),
+        lwo.points(lwo.CUBE),
+        lwo.polygons(lwo.CUBE_FACES[:4]),
+        lwo.surface_tags([0, 1, 2]),
+        lwo.image(1, "used.png"),
+        lwo.surface(
+            "Glass",
+            lwo.block(b"TRAN", lwo.floats(0.5)),
+            lwo.block(b"DIFF", lwo.floats(0.25)),
+            lwo.block(b"RIND", lwo.floats(1.0)),
+        ),
+        lwo.surface(
+            "Images",
+            lwo.block(b"DIFF", lwo.floats(0.5)),
+            # Written from top to bottom, the ordinals have the order.
+            lwo.texture(b"COLR", 1, *placed, ordinal=b"\x90\x80", opacity=0.25),
+            lwo.texture(b"COLR", 1, *placed, ordinal=b"\x80"),
+            lwo.texture(b"BUMP", 1, *placed, ordinal=b"\x80\x80"),
+        ),
+    )
+    mesh = obj.data
+    names = [mesh.materials[face.material_index].name for face in mesh.polygons]
+    require(names[:3] == ["Glass", "Images", "Absent"], f"materials are {names}")
+    require(names[3] not in names[:3], "a face without a surface shares a material")
+
+    glass = shader_of(mesh.materials["Glass"]).inputs
+    require(close(glass["Base Color"].default_value, (0.25, 0.25, 0.25, 1)), "diffuse")
+    require(close(glass["Alpha"].default_value, 0.5), "transparency")
+    require(glass["Transmission Weight"].default_value == 0.0, "transparent twice")
+    require(glass["IOR"].default_value > 1.0, "refraction index removes highlights")
+
+    material = mesh.materials["Images"]
+    shader = shader_of(material)
+    nodes = material.node_tree.nodes
+    images = [node for node in nodes if node.type == "TEX_IMAGE"]
+    spaces = {node.label[:4]: node.image.colorspace_settings.name for node in images}
+    require(spaces == {"COLR": "sRGB", "BUMP": "Non-Color"}, f"color spaces are {spaces}")
+    mixes = used_mixes(nodes)
+    require(close(mixes.get("MIX", 0), 0.25) and "MULTIPLY" in mixes, f"mixes are {mixes}")
+    require(shader.inputs["Normal"].is_linked, "bump image is not used")
+    require(not shader.inputs["Alpha"].is_linked, "an image makes the surface transparent")
+    scales = {tuple(n.inputs["Scale"].default_value) for n in nodes if n.type == "MAPPING"}
+    require((4.0, 1.0, 2.0) in scales, f"projection sizes are {scales}")
+    position = mesh.attributes["lwo_position"].data[0].vector
+    require(close(position, (0, 0, 0)), "projection doesn't ignore the pivot")
+
+
+def validate_new_texture_layers(folder):
+    """An attribute of an LWO3 surface has a stack of layers, each with its own place."""
+    hull = Path(ROOT, "tests/lwo_interceptor/src/LWO3/Federation - Interceptor/objects")
+    reset_importer()
+    parsed = io_scene_lwo.lwoObject(str(hull / "interceptor_hull.lwo"))
+    parsed.read(bpy.types.Scene.ch)
+    (texture,) = parsed.surfs["inc_hull"].textures["DIFF"]
+    require(texture.size == (100.0, 100.0, 100.0), f"hull size is {texture.size}")
+    require(texture.center == (0.0, 0.0, 0.0), f"hull center is {texture.center}")
+
+    write_image(folder, "used.png")
+    planar = (
+        lwo.chunk(b"PROJ", lwo.shorts(0)),
+        lwo.chunk(b"AXIS", lwo.shorts(2)),
+        lwo.chunk(b"IMAG", lwo.shorts(1)),
+    )
+    obj = import_synthetic(
+        folder,
+        "layers.lwo",
+        b"LWO3",
+        lwo.tags("Stack"),
+        lwo.layer(),
+        lwo.points(lwo.SQUARE),
+        lwo.polygons([(0, 1, 2, 3)]),
+        lwo.surface_tags([0]),
+        lwo.new_image(1, "used.png"),
+        lwo.new_surface(
+            "Stack",
+            lwo.new_entry(
+                "Diffuse",
+                0.5,
+                lwo.new_layer(*planar, size=(4, 2, 1), ordinal=b"\x90", opacity=0.25),
+                lwo.new_layer(size=(9, 9, 9), ordinal=b"\xa0", kind=b"PROC"),
+                lwo.new_layer(*planar, size=(6, 3, 1), ordinal=b"\x80"),
+            ),
+        ),
+    )
+    nodes = obj.data.materials["Stack"].node_tree.nodes
+    scales = {tuple(n.inputs["Scale"].default_value) for n in nodes if n.type == "MAPPING"}
+    require({(4, 1, 2), (6, 1, 3)} <= scales, f"projection sizes are {scales}")
+    require((9, 9, 9) not in scales, "a procedural is used as an image")
+    mixes = used_mixes(nodes)
+    require(close(mixes.get("MIX", 0), 0.25), f"the layers are in the wrong order: {mixes}")
+
+
+def validate_tolerance(folder):
+    square = (lwo.points(lwo.SQUARE), lwo.polygons([(0, 1, 2, 3)]))
+    obj = import_synthetic(folder, "no_layer.lwo", b"LWO2", *square)
+    require(obj.name == "no_layer", "a file without a layer has the wrong name")
+
+    path = lwo.write(Path(folder, "no_pad.lwo"), b"LWO2", *square, lwo.chunk(b"DESC", b"a"))
+    path.write_bytes(path.read_bytes()[:-1])
+    reset_importer()
+    require(bpy.ops.import_scene.lwo(filepath=str(path)) == {"FINISHED"}, "no padding")
+
+    # Scripts can't answer a prompt, so they get the object without the image.
+    import_synthetic(folder, "no_image.lwo", b"LWO2", *square, lwo.image(1, "absent.png"))
+    require(bpy.types.Scene.lwo is None, "a script left an import pending")
+
+    reset_importer()
+    files = [{"name": "no_layer.lwo"}, {"name": "no_image.lwo"}]
+    bpy.ops.import_scene.lwo(directory=str(folder), files=files)
+    require(len(bpy.data.meshes) == 2, "not all of the chosen files are imported")
+
+    # The weight is for a point that doesn't exist.
+    weights = lwo.point_map(b"WGHT", "W", 1, {99: (1.0,)})
+    try:
+        import_synthetic(folder, "broken.lwo", b"LWO2", *square, weights)
+    except RuntimeError:
+        left = [*bpy.data.objects, *bpy.data.meshes]
+        require(not left, f"a failed import left {left}")
+    else:
+        raise RuntimeError("a broken file was imported")
+
+
+def validate_doubled_polygons(folder):
+    def faces(surfaces):
+        obj = import_synthetic(
+            folder,
+            "doubled.lwo",
+            b"LWO2",
+            lwo.tags("Front", "Back"),
+            lwo.layer(),
+            lwo.points(lwo.SQUARE * 2),
+            lwo.polygons([(0, 1, 2, 3), (7, 6, 5, 4)]),
+            lwo.surface_tags(surfaces),
+            lwo.surface("Front"),
+            lwo.surface("Back"),
+        )
+        return len(obj.data.polygons)
+
+    require(faces([0, 0]) == 1, "the back of a polygon is not left out")
+    require(faces([0, 1]) == 2, "a back with its own surface is lost")
+
+
+def validate_mirrored_normals():
+    mesh = import_fixture("tests/assimp/src/LWO/LWO2/ModoExport_vertNormals.lwo")[0].data
+    require(
+        all(
+            mesh.corner_normals[index].vector.dot(face.normal) > 0.5
+            for face in mesh.polygons
+            for index in face.loop_indices
+        ),
+        "custom normals point away from their faces",
+    )
+
+
+def validate_image_search(folder):
+    project = Path(folder, "project")
+    for name in ("Objects/Ship", "Images/Hull"):
+        Path(project, name).mkdir(parents=True)
+    stored = Path(project, "Images", "Hull", "Plate.png")
+    stored.write_bytes(b"")
+    source = Path(project, "Objects", "Ship", "ship.lwo")
+
+    finder = ImageFinder(source)
+    for path in ("images/hull/plate.PNG", r"D:\Work\Images\Hull\plate.png", "plate.png"):
+        found = finder.find(path)
+        require(found and Path(found) == stored, f"{path} was found at {found}")
+    require(finder.find("other.png") is None, "found an image that doesn't exist")
+
+    probed = []
+    original = os.path.isfile
+    os.path.isfile = lambda path: probed.append(str(path)) or False
+    try:
+        ImageFinder(source).find(r"\\unknown.invalid\share\plate.png")
+        ImageFinder(source).find("//unknown.invalid/share/plate.png")
+    finally:
+        os.path.isfile = original
+    if os.name == "nt":
+        contacted = [path for path in probed if "unknown.invalid" in path.split("project")[0]]
+        require(not contacted, f"contacted a server named in the file: {contacted}")
 
 
 def main():
@@ -243,6 +595,15 @@ def main():
             ("nested layer positions", validate_nested_layers),
             ("procedural textures", validate_procedural_textures),
             ("missing image prompt", validate_missing_image_prompt),
+            ("mirrored normals", validate_mirrored_normals),
+            ("LWOB objects", in_folder(validate_old_objects)),
+            ("smoothing angle", in_folder(validate_smoothing)),
+            ("point and corner maps", in_folder(validate_point_and_corner_maps)),
+            ("material values and images", in_folder(validate_materials)),
+            ("LWO3 texture layers", in_folder(validate_new_texture_layers)),
+            ("unusual files", in_folder(validate_tolerance)),
+            ("doubled polygons", in_folder(validate_doubled_polygons)),
+            ("image search", in_folder(validate_image_search)),
         )
         for label, check in feature_checks:
             try:

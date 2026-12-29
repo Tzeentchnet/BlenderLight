@@ -16,7 +16,11 @@
 #
 # ##### END GPL LICENSE BLOCK #####
 
+# Copyright (C) 2019-2026 Dave Keeshan
 # Copyright (C) 2026 Kenneth Peters
+#
+# The checks for doubled polygons and mirrored normals are adapted from
+# construct_mesh.py in nangtani/blender-import-lwo 1.6.0.
 
 from itertools import chain
 
@@ -24,7 +28,16 @@ import bpy
 import mathutils
 import numpy as np
 from bpy_extras.mesh_utils import ngon_tessellate
-from .gen_material import lwo2cycles, get_existing
+from .gen_material import (
+    POSITION_ATTRIBUTE,
+    get_existing,
+    lwo2cycles,
+    needs_positions,
+)
+from .lwoObject import _obj_surf
+
+# Blender doesn't have more in a mesh.
+_MAX_UV_MAPS = 8
 
 
 def _newell_normal(points):
@@ -71,7 +84,94 @@ def _polygon_loops(source_polygon_id, polygon_remap, loop_starts, polygon_sizes)
         yield from range(start, start + int(polygon_sizes[face_id]))
 
 
-def _create_mesh(name, points, polygons):
+def _find_doubled_polygons(layer_data):
+    """Return the polygons that are at the same place as an earlier one.
+
+    LightWave only shows the front of a polygon, so objects often have a second
+    one for the back. Blender shows both sides, and in Cycles the two would be in
+    each other's shadow. Keep the ones that look different.
+    """
+    coordinates = np.asarray(layer_data.pnts, dtype=np.float32).reshape((-1, 3))
+    coordinates = coordinates + 0.0  # There is a negative zero too.
+    if not len(coordinates):
+        return set()
+    _, places = np.unique(coordinates, axis=0, return_inverse=True)
+    places = places.ravel()
+    if int(places.max()) + 1 == len(places):
+        return set()  # _create_mesh removes the ones that share their points.
+
+    polygons = layer_data.pols
+    sizes = np.fromiter(map(len, polygons), dtype=np.int64, count=len(polygons))
+    point_ids = np.fromiter(chain.from_iterable(polygons), dtype=np.int64)
+    if not point_ids.size or int(point_ids.max()) >= len(places):
+        return set()  # _create_mesh reports the point that doesn't exist.
+
+    # Give each place a random number, and add up the ones of each polygon. Only
+    # polygons with the same sum can be at the same place.
+    numbers = np.random.default_rng(0).integers(2**63, size=len(places), dtype=np.uint64)
+    sums = np.zeros(len(point_ids) + 1, dtype=np.uint64)
+    np.cumsum(numbers[places[point_ids]], out=sums[1:])
+    ends = np.cumsum(sizes)
+    sums = sums[ends] - sums[ends - sizes]
+    _, sum_ids, counts = np.unique(sums, return_inverse=True, return_counts=True)
+    candidates = np.flatnonzero((counts[sum_ids] > 1) & (sizes >= 3))
+
+    places = places.tolist()
+    groups = {}
+    for polygon_id in candidates.tolist():
+        key = tuple(sorted(places[point_id] for point_id in polygons[polygon_id]))
+        groups.setdefault(key, []).append(polygon_id)
+    groups = [group for group in groups.values() if len(group) > 1]
+    if not groups:
+        return set()
+
+    surfaces = {
+        polygon_id: tag
+        for tag, polygon_ids in layer_data.surf_tags.items()
+        for polygon_id in polygon_ids
+    }
+    point_maps = [
+        {values[0]: tuple(values[1:]) for values in point_map}
+        for point_map in (*layer_data.wmaps.values(), *layer_data.morphs.values())
+    ]
+    corner_maps = [
+        (maps.get("PointMap", {}), maps.get("FaceMap", {}))
+        for maps in (
+            *layer_data.colmaps.values(),
+            *(
+                layer_data.uvmaps_vmap.get(name, {})
+                | layer_data.uvmaps_vmad.get(name, {})
+                for name in {*layer_data.uvmaps_vmap, *layer_data.uvmaps_vmad}
+            ),
+        )
+    ]
+
+    def describe(polygon_id):
+        corners = frozenset(
+            (
+                places[point_id],
+                *(point_map.get(point_id) for point_map in point_maps),
+                *(
+                    faces.get(polygon_id, {}).get(point_id, points.get(point_id))
+                    for points, faces in corner_maps
+                ),
+            )
+            for point_id in layer_data.pols[polygon_id]
+        )
+        return surfaces.get(polygon_id), corners
+
+    doubled = set()
+    for group in groups:
+        found = set()
+        for polygon_id in group:
+            description = describe(polygon_id)
+            if description in found:
+                doubled.add(polygon_id)
+            found.add(description)
+    return doubled
+
+
+def _create_mesh(name, points, polygons, doubled=frozenset()):
     coordinates = np.asarray(points, dtype=np.float32)
     if coordinates.size == 0:
         coordinates = coordinates.reshape((0, 3))
@@ -97,6 +197,9 @@ def _create_mesh(name, points, polygons):
     duplicate_count = 0
     for polygon_id, polygon in enumerate(polygons):
         if len(polygon) < 3:
+            continue
+        if polygon_id in doubled:
+            duplicate_count += 1
             continue
         pieces = (polygon,)
         if len(set(polygon)) != len(polygon):
@@ -162,19 +265,29 @@ def _create_mesh(name, points, polygons):
     )
 
 
-def _set_materials(mesh, layer_data, lwo, polygon_remap):
-    material_indices = np.zeros(len(mesh.polygons), dtype=np.int32)
-    smooth_faces = np.zeros(len(mesh.polygons), dtype=np.bool_)
-    material_slot = 0
+def _get_material(lwo, ch, name):
+    """Return a material, a plain one if the file doesn't have the surface."""
+    surf = _obj_surf()
+    name = surf.name = name or surf.name
+    if name not in lwo.materials:
+        print(f"WARNING: surface {name!r} is not in the file")
+        lwo.materials[name] = _build_material(surf, ch)
+    return lwo.materials[name]
+
+
+def _set_materials(mesh, layer_data, lwo, ch, polygon_remap):
+    """Assign the materials, and return the smoothing angle of each face."""
+    material_indices = np.full(len(mesh.polygons), -1, dtype=np.int32)
+    smoothing_angles = np.zeros(len(mesh.polygons), dtype=np.float64)
+
+    def add_material(name):
+        material = _get_material(lwo, ch, name)
+        mesh.materials.append(material.mat)
+        return max(material.angle, 0.0) if material.smooth else 0.0
 
     for tag_index, polygon_indices in layer_data.surf_tags.items():
-        if tag_index >= len(lwo.tags):
+        if not 0 <= tag_index < len(lwo.tags):
             raise ValueError(f"Surface tag index {tag_index} is out of range")
-        material = lwo.materials.get(lwo.tags[tag_index])
-        if material is None:
-            continue
-
-        mesh.materials.append(material.mat)
         face_indices = np.asarray(
             [
                 face_id
@@ -183,13 +296,68 @@ def _set_materials(mesh, layer_data, lwo, polygon_remap):
             ],
             dtype=np.int32,
         )
-        material_indices[face_indices] = material_slot
-        smooth_faces[face_indices] = material.smooth
-        material_slot += 1
+        material_indices[face_indices] = len(mesh.materials)
+        smoothing_angles[face_indices] = add_material(lwo.tags[tag_index])
+
+    unassigned = material_indices < 0
+    if len(mesh.materials) and unassigned.any():
+        # These would get the first material otherwise.
+        material_indices[unassigned] = len(mesh.materials)
+        add_material(None)
+    material_indices[material_indices < 0] = 0
 
     if len(mesh.polygons):
         mesh.polygons.foreach_set("material_index", material_indices)
-        mesh.polygons.foreach_set("use_smooth", smooth_faces)
+        mesh.polygons.foreach_set("use_smooth", smoothing_angles > 0.0)
+    return smoothing_angles
+
+
+def _mark_sharp_edges(mesh, smoothing_angles):
+    """Stop the smoothing at edges that are sharper than the surface allows."""
+    if not smoothing_angles.any():
+        return
+
+    face_count = len(mesh.polygons)
+    loop_edges = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", loop_edges)
+    face_sizes = np.empty(face_count, dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", face_sizes)
+    normals = np.empty(3 * face_count, dtype=np.float32)
+    mesh.polygons.foreach_get("normal", normals)
+    normals = normals.reshape((-1, 3)).astype(np.float64)
+
+    # List the faces by edge, and take the edges between two of them.
+    order = np.argsort(loop_edges, kind="stable")
+    edge_faces = np.repeat(np.arange(face_count), face_sizes)[order]
+    counts = np.bincount(loop_edges, minlength=len(mesh.edges))
+    starts = np.cumsum(counts) - counts
+    shared = np.flatnonzero(counts == 2)
+    first = edge_faces[starts[shared]]
+    second = edge_faces[starts[shared] + 1]
+
+    # Unlike arccos, this is exact for small angles.
+    angles = np.arctan2(
+        np.linalg.norm(np.cross(normals[first], normals[second]), axis=1),
+        np.einsum("ij,ij->i", normals[first], normals[second]),
+    )
+    limits = np.minimum(smoothing_angles[first], smoothing_angles[second])
+    sharp = np.zeros(len(mesh.edges), dtype=np.bool_)
+    # The angles are stored as floats, so allow for some rounding.
+    sharp[shared] = angles > limits + 1e-4
+    if sharp.any():
+        attribute = mesh.attributes.new(
+            name="sharp_edge", type="BOOLEAN", domain="EDGE"
+        )
+        attribute.data.foreach_set("value", sharp)
+
+
+def _set_positions(mesh, coordinates, pivot):
+    """Store the points without the pivot, for images that are projected."""
+    positions = coordinates + np.asarray(pivot, dtype=np.float32)
+    attribute = mesh.attributes.new(
+        name=POSITION_ATTRIBUTE, type="FLOAT_VECTOR", domain="POINT"
+    )
+    attribute.data.foreach_set("vector", positions.ravel())
 
 
 def _set_shape_keys(ob, layer_data, coordinates):
@@ -200,6 +368,7 @@ def _set_shape_keys(ob, layer_data, coordinates):
     ob.shape_key_add(name="Basis")
     for morph_name, morph_data in layer_data.morphs.items():
         shape_key = ob.shape_key_add(name=morph_name)
+        shape_key.value = 0.0  # Blender 5.2 turns new shape keys on.
         shape_coordinates = coordinates.copy()
         for point_id, x, y, z in morph_data:
             if point_id < 0 or point_id >= len(shape_coordinates):
@@ -254,16 +423,23 @@ def _set_color_attributes(
 def _set_uv_layers(
     mesh,
     layer_data,
+    used_names,
     loop_vertices,
     loop_starts,
     polygon_sizes,
     polygon_remap,
 ):
+    # The maps that the surfaces use come first, in case there are too many.
     map_names = sorted(
-        set(layer_data.uvmaps_vmap).union(layer_data.uvmaps_vmad)
+        set(layer_data.uvmaps_vmap).union(layer_data.uvmaps_vmad),
+        key=lambda name: (name not in used_names, name),
     )
     if not map_names:
         return
+    if len(map_names) > _MAX_UV_MAPS:
+        left_out = ", ".join(map_names[_MAX_UV_MAPS:])
+        print(f"WARNING: Blender has room for {_MAX_UV_MAPS} UV maps, not: {left_out}")
+        map_names = map_names[:_MAX_UV_MAPS]
 
     print(f"Adding {len(map_names)} UV Maps")
     for map_name in map_names:
@@ -295,6 +471,40 @@ def _normalize(vectors):
     return vectors
 
 
+def _unmirror_normals(mesh, layer_data, polygon_remap):
+    """Return the normals of the points and corners in the right direction.
+
+    Modo mirrors the normals that it exports, but not the points: Z in the file,
+    Y here. Use whichever direction agrees with the faces.
+    """
+    pairs = [
+        (normal, mesh.vertices[point_id].normal)
+        for point_id, normal in layer_data.vnorms.items()
+        if 0 <= point_id < len(mesh.vertices)
+    ]
+    pairs += [
+        (values[1:], mesh.polygons[polygon_remap[polygon_id][0]].normal)
+        for polygon_id, normals in layer_data.lnorms.items()
+        if polygon_id in polygon_remap
+        for values in normals
+    ]
+    if not pairs:
+        return layer_data.vnorms, layer_data.lnorms
+    stored = np.asarray([normal for normal, _ in pairs], dtype=np.float64)
+    actual = np.asarray([normal[:] for _, normal in pairs], dtype=np.float64)
+    # Turning Y around only changes the sign of its part of the dot product.
+    if float((stored[:, 1] * actual[:, 1]).sum()) >= 0.0:
+        return layer_data.vnorms, layer_data.lnorms
+
+    print("Custom normals are mirrored, turning them around")
+    vnorms = {point_id: (x, -y, z) for point_id, (x, y, z) in layer_data.vnorms.items()}
+    lnorms = {
+        polygon_id: [(point_id, x, -y, z) for point_id, x, y, z in normals]
+        for polygon_id, normals in layer_data.lnorms.items()
+    }
+    return vnorms, lnorms
+
+
 def _set_custom_normals(
     mesh,
     layer_data,
@@ -307,15 +517,16 @@ def _set_custom_normals(
         return
 
     print("Adding Custom Normals")
+    vnorms, lnorms = _unmirror_normals(mesh, layer_data, polygon_remap)
     vertex_normals = np.empty((len(mesh.vertices), 3), dtype=np.float32)
     mesh.vertices.foreach_get("normal", vertex_normals.ravel())
-    for point_id, normal in layer_data.vnorms.items():
+    for point_id, normal in vnorms.items():
         if point_id < 0 or point_id >= len(vertex_normals):
             raise ValueError(f"Normal map references point {point_id}")
         vertex_normals[point_id] = normal
     _normalize(vertex_normals)
 
-    if not layer_data.lnorms:
+    if not lnorms:
         normal_attribute = mesh.attributes.new(
             name="custom_normal",
             type="FLOAT_VECTOR",
@@ -325,7 +536,7 @@ def _set_custom_normals(
         return
 
     loop_normals = vertex_normals[loop_vertices].copy()
-    for source_polygon_id, normals in layer_data.lnorms.items():
+    for source_polygon_id, normals in lnorms.items():
         point_normals = {point_id: (x, y, z) for point_id, x, y, z in normals}
         for loop_index in _polygon_loops(
             source_polygon_id, polygon_remap, loop_starts, polygon_sizes
@@ -404,26 +615,69 @@ def build_armature(layer_data, bones):
         prev_bone = nb
 
 
-def build_materials(lwo, ch):
+def _build_material(surf, ch, use_positions=False):
+    material = get_existing(surf, ch.use_existing_materials)
+    if material is None:
+        material = lwo2cycles(surf, use_positions)
+    return material
+
+
+def build_materials(lwo, ch, use_positions):
     print(f"Adding {len(lwo.surfs)} Materials")
 
-    # renderer = bpy.context.scene.render.engine
     for key, surf in lwo.surfs.items():
-        m = get_existing(surf, ch.use_existing_materials)
-        if m is None:
-            m = lwo2cycles(surf)
-        lwo.materials[key] = m
+        lwo.materials[key] = _build_material(surf, ch, use_positions)
+
+
+def _data_blocks():
+    return {
+        block
+        for collection in (
+            bpy.data.objects,
+            bpy.data.meshes,
+            bpy.data.armatures,
+            bpy.data.materials,
+            bpy.data.images,
+            bpy.data.node_groups,
+        )
+        for block in collection
+    }
 
 
 def build_objects(lwo, ch):
-    """Using the gathered data, create the objects."""
-    ob_dict = {}  # Used for the parenting setup.
+    """Using the gathered data, create the objects, or nothing if that fails."""
+    before = _data_blocks()
+    try:
+        _build_objects(lwo, ch)
+    except Exception:
+        if bpy.context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.data.batch_remove(_data_blocks() - before)
+        raise
 
-    build_materials(lwo, ch)
+
+def _build_objects(lwo, ch):
+    ob_dict = {}  # Used for the parenting setup.
+    # The origin of an object is the pivot of its layer, but the place of a
+    # projected image doesn't depend on that.
+    use_positions = any(any(layer_data.pivot) for layer_data in lwo.layers)
+    projected_surfs = {
+        key
+        for key, surf in lwo.surfs.items()
+        if use_positions and needs_positions(surf)
+    }
+    used_uv_maps = {
+        texture.uvname
+        for surf in lwo.surfs.values()
+        for textures in surf.textures.values()
+        for texture in textures
+    }
+
+    build_materials(lwo, ch, use_positions)
 
     # Single layer objects use the object file's name instead.
-    if len(lwo.layers) and lwo.layers[-1].name == "Layer 1":
-        lwo.layers[-1].name = lwo.name
+    if len(lwo.layers) == 1 and lwo.layers[0].name == "Layer 1":
+        lwo.layers[0].name = lwo.name
         print(f"Building '{lwo.name}' Object")
     else:
         print(f"Building {len(lwo.layers)} Objects")
@@ -440,7 +694,12 @@ def build_objects(lwo, ch):
             loop_starts,
             polygon_sizes,
             polygon_remap,
-        ) = _create_mesh(layer_data.name, layer_data.pnts, layer_data.pols)
+        ) = _create_mesh(
+            layer_data.name,
+            layer_data.pnts,
+            layer_data.pols,
+            _find_doubled_polygons(layer_data),
+        )
 
         ob = bpy.data.objects.new(layer_data.name, me)
 
@@ -455,7 +714,14 @@ def build_objects(lwo, ch):
         # Move the object so the pivot is in the right place.
         ob.location = pivot
 
-        _set_materials(me, layer_data, lwo, polygon_remap)
+        smoothing_angles = _set_materials(me, layer_data, lwo, ch, polygon_remap)
+        add_subd = layer_data.has_subds and ch.add_subd_mod
+        if not add_subd:  # The edges aren't sharp once they are subdivided.
+            _mark_sharp_edges(me, smoothing_angles)
+        if projected_surfs.intersection(
+            lwo.tags[tag_index] for tag_index in layer_data.surf_tags
+        ):
+            _set_positions(me, coordinates, layer_data.pivot)
 
         # Create the Vertex Groups (LW's Weight Maps).
         if len(layer_data.wmaps) > 0:
@@ -472,15 +738,17 @@ def build_objects(lwo, ch):
                     vgroup.add((pvp[0],), pvp[1], "REPLACE")
 
         _set_shape_keys(ob, layer_data, coordinates)
-        _set_color_attributes(
+        # Attributes can't share a name, and materials need those of the UV maps.
+        _set_uv_layers(
             me,
             layer_data,
+            used_uv_maps,
             loop_vertices,
             loop_starts,
             polygon_sizes,
             polygon_remap,
         )
-        _set_uv_layers(
+        _set_color_attributes(
             me,
             layer_data,
             loop_vertices,
@@ -501,7 +769,7 @@ def build_objects(lwo, ch):
         me.update()
 
         # Unfortunately we can't exlude certain faces from the subdivision.
-        if layer_data.has_subds and ch.add_subd_mod:
+        if add_subd:
             ob.modifiers.new(name="Subsurf", type="SUBSURF")
 
         # Should we build an armature from the embedded rig?

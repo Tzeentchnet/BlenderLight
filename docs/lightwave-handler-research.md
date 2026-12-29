@@ -1,11 +1,31 @@
 # LightWave handler research
 
-Research date: 2026-11-16.
+Research date: 2026-11-16. Upstream reviewed again: 2026-12-29.
 
 This survey is used to prioritize BlenderLight format coverage. External
-implementations are treated as behavioral references only. No source code from
-K3D, Assimp, Three.js, or the other projects listed below is vendored into the
+implementations are treated as behavioral references only, except for the
+upstream project that BlenderLight was forked from. No source code from K3D,
+Assimp, Three.js, or the other projects listed below is vendored into the
 add-on.
+
+## Upstream
+
+[nangtani/blender-import-lwo](https://github.com/nangtani/blender-import-lwo)
+1.6.0 (GPL-3.0-or-later) has grown well past the version that BlenderLight
+started from.
+
+| Upstream feature | In BlenderLight |
+|---|---|
+| Search for images around the object | Adapted, but a network server named in a file is only contacted if the object is on it too |
+| Planar, cylindrical, spherical, and cubic projections | Adapted |
+| Glossiness to roughness | Adapted |
+| Doubled polygons and mirrored Modo normals | Adapted |
+| Import of several files | Own implementation |
+| Procedural textures | Not included |
+| LWO2 and LWO3 node connections | Not included |
+| IFF/ILBM images | Not included |
+| Scene (`.lws`) import | Not included |
+| Object and scene export | Not included |
 
 ## Primary format references
 
@@ -36,20 +56,22 @@ add-on.
    the surface node data. BlenderLight maps core color, diffuse, luminosity,
    specular, glossiness/roughness, reflection, transparency, refraction,
    translucency, metallic, and bump values.
-4. LWO3 image-map entries still expose clip IDs and UV-map names, so the
-   importer can connect resolved images to Blender's Principled BSDF.
+4. A texture of an LWO3 entry is a stack of `FORM BLOK` layers. Each one has its
+   own type, order, opacity, placement, clip ID, and UV-map name, and clip ID 0
+   means that it has no image.
 5. Blender 5.2's attribute API and bundled NumPy allow topology and corner data
    to be transferred in bulk without legacy `MeshEdge.crease` or per-element
    assignment.
+6. LightWave shows only the front of a polygon, so objects often have a second
+   polygon for the back. BlenderLight leaves out the ones that look the same.
+7. The alpha of an image doesn't make a LightWave surface transparent.
 
 ## Coverage priorities
 
-1. Translate arbitrary LWO3 node connections, starting with Standard Surface,
-   Image, Bump, Normal, Mix, and Math nodes.
-2. Convert planar, cylindrical, spherical, and cubic projections into Blender
-   mapping nodes.
-3. Add LWO3 envelopes, gradients, and procedural-texture fallbacks.
-4. Extend polygon-tag handling for parts and selection sets.
-5. Evaluate LightWave scene (`.lws`) import separately from object import.
-6. Add an LWO2 writer and round-trip fixtures, using only compatible,
-   independently implemented behavior.
+1. Translate LWO3 node connections, starting with an Image node that is connected
+   to the material. No fixture has one yet, so this needs a sample file first.
+2. Add procedural textures, gradients, and envelopes. Upstream has
+   procedurals, and gradients that recolor an image.
+3. Extend polygon-tag handling for parts and selection sets.
+4. Evaluate LightWave scene (`.lws`) import and object export separately from
+   object import. Upstream has both.

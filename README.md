@@ -15,12 +15,17 @@ the commonly used geometry and material portions of LWO3.
 - Faces, loose points and edges, subpatches, Catmull-Clark subdivision, and
   native Blender n-gons
 - Surface assignments and Principled BSDF material conversion
-- LWO3 standard-node values and color image references
+- LWO3 standard-node values and their image layers
+- Image layers with opacity, blend modes, and alpha layers, placed by UV map or
+  by planar, cylindrical, spherical, or cubic projection
+- Images found by name in the folders around the object, also when the file has
+  the path of another computer
 - Point and discontinuous UV maps
 - RGB/RGBA color attributes
 - Weight maps, relative and absolute morphs, edge creases, and custom normals
 - Skelegon-to-armature conversion
-- Blender file drag-and-drop for `.lwo`, `.lwo2`, and `.lwo3`
+- Import of several files at once, from the file browser or by drag-and-drop of
+  `.lwo`, `.lwo2`, and `.lwo3`
 - NumPy-backed bulk mesh and attribute transfer
 
 See the [LightWave handler research](docs/lightwave-handler-research.md) for
@@ -48,17 +53,22 @@ In Blender, open **Edit > Preferences > Get Extensions**, open the menu in the
 top-right, choose **Install from Disk**, and select
 `dist/blenderlight-2.0.0.zip`.
 
-Import through **File > Import > LightWave Object (.lwo)** or drag a supported
-file into the 3D View.
+Import through **File > Import > LightWave Object (.lwo)** or drag supported
+files into the 3D View.
+
+If images of a single file can't be found, BlenderLight asks for their folder.
+When you import several files, or import from a script, it finishes without them
+and shows a warning.
 
 ## Development
 
 The fixture corpus contains 83 LWOB, LWO2, and LWO3 objects. The validator
 imports every fixture and checks Blender 5.2 geometry, materials, UVs, color
-attributes, and custom normals.
+attributes, and custom normals. It also writes small objects of its own for
+cases that no fixture has.
 
 ```powershell
-python -m flake8 io_scene_lwo scripts\validate_blender52.py
+python -m flake8 io_scene_lwo scripts
 
 & "D:\Blender Foundation\Blender 5.2\blender.exe" `
   --background `
@@ -73,22 +83,25 @@ The same validation runs in GitHub Actions on Windows and Linux.
 
 - `io_scene_lwo/` - installable Blender extension
 - `scripts/validate_blender52.py` - dependency-free regression validator
+- `scripts/synthetic_lwo.py` - writes the validator's small test objects
 - `tests/` - active LightWave fixtures and referenced images
 - `docs/` - format-handler research and coverage roadmap
 
 ## Current limitations
 
 - LightWave scene (`.lws`) files are not imported.
-- Arbitrary LWO3 node graphs, envelopes, procedural textures, gradients, and
-  every third-party node are not yet translated.
-- Non-UV planar, cylindrical, cubic, and spherical image projections are
-  parsed but are not yet converted to Blender mapping nodes.
+- Envelopes, procedural textures, and gradients are left out.
+- LWO3 materials are read from the material node and the image layers in it.
+  Other nodes, such as an Image node connected to the material, are not
+  translated.
+- Reflection is approximated with the Coat of the Principled BSDF.
 
 ## Credits and license
 
 BlenderLight is maintained by Kenneth Peters. It began with the
 [nangtani/blender-import-lwo](https://github.com/nangtani/blender-import-lwo)
-codebase and preserves its authorship in [NOTICE.md](NOTICE.md).
+codebase, includes code adapted from its later releases, and preserves its
+authorship in [NOTICE.md](NOTICE.md).
 
 BlenderLight is distributed under the
 [GNU General Public License v3.0 or later](LICENSE). The upstream MIT notice is

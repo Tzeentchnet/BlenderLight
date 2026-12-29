@@ -18,18 +18,15 @@
 
 # Copyright (C) 2026 Kenneth Peters
 
+import math
 import os
 import struct
-import re
 from pprint import pprint
 from collections import OrderedDict
 from .chunk import Chunk
+from .find_files import ImageFinder
 
 DEBUG = False
-
-
-class lwoNoImageFoundException(Exception):
-    pass
 
 
 class lwoUnsupportedFileException(Exception):
@@ -105,6 +102,14 @@ class _obj_layer(_lwo_base):
         self.has_subds = False
 
 
+def _first_layer():
+    """Return the layer of a file that doesn't define any."""
+    layer = _obj_layer()
+    layer.name = "Layer 1"
+    layer.index = 0
+    return layer
+
+
 class _obj_surf(_lwo_base):
     __slots__ = (
         "name",
@@ -122,13 +127,12 @@ class _obj_surf(_lwo_base):
         "glos",
         "shrp",
         "bump",
-        "strs",
+        "angle",
         "smooth",
         "rough",
         "metal",
         "double_sided",
         "textures",
-        "textures_5",
     )
 
     def __init__(self):
@@ -147,13 +151,12 @@ class _obj_surf(_lwo_base):
         self.glos = 0.4  # Glossiness
         self.shrp = 0.0  # Diffuse Sharpness
         self.bump = 1.0  # Bump
-        self.strs = 0.0  # Smooth Threshold
+        self.angle = 0.0  # Largest angle that is smoothed, in radians
         self.smooth = False  # Surface Smoothing
         self.rough = None
         self.metal = 0.0
         self.double_sided = False
         self.textures = {}  # Textures list
-        self.textures_5 = []  # Textures list for LWOB
 
     def lwoprint(self):  # debug: no cover
         print("SURFACE")
@@ -171,7 +174,7 @@ class _obj_surf(_lwo_base):
         print(f"Translucency:       {self.trnl*100:>8.1f}%")
         print(f"Bump:               {self.bump*100:>8.1f}%")
         print(f"Smoothing:          {self.smooth:>8}")
-        print(f"Smooth Threshold:   {self.strs*100:>8.1f}%")
+        print(f"Smooth Threshold:   {math.degrees(self.angle):>8.1f}")
         print(f"Reflection Bluring: {self.rblr*100:>8.1f}%")
         print(f"Refraction Bluring: {self.tblr*100:>8.1f}%")
         print(f"Diffuse Sharpness:  {self.shrp*100:>8.1f}%")
@@ -187,9 +190,15 @@ class _surf_texture(_lwo_base):
         "opac",
         "opactype",
         "enab",
+        "ordinal",
         "clipid",
         "projection",
-        "enab",
+        "axis",
+        "center",
+        "size",
+        "rotation",
+        "wrap",
+        "repeat",
         "uvname",
         "channel",
         "type",
@@ -203,8 +212,16 @@ class _surf_texture(_lwo_base):
         self.opac = 1.0
         self.opactype = 0
         self.enab = True
+        self.ordinal = b""  # Sorts the layers of a channel, the lowest one first
         self.projection = 5
-        self.uvname = "UVMap"
+        self.axis = 2
+        # The placement is in LightWave's axes, where Y is up.
+        self.center = (0.0, 0.0, 0.0)
+        self.size = (1.0, 1.0, 1.0)
+        self.rotation = (0.0, 0.0, 0.0)
+        self.wrap = 1
+        self.repeat = (1.0, 1.0)  # Around a cylinder or sphere
+        self.uvname = ""
         self.channel = "COLR"
         self.type = "IMAP"
         self.func = None
@@ -226,17 +243,6 @@ class _surf_texture(_lwo_base):
         print()
 
 
-class _surf_texture_5(_lwo_base):
-    __slots__ = ("id", "image", "X", "Y", "Z")
-
-    def __init__(self):
-        self.id = id(self)
-        self.image = None
-        self.X = False
-        self.Y = False
-        self.Z = False
-
-
 def read_lwostring(raw_name):
     """Parse a zero-padded string."""
 
@@ -248,8 +254,12 @@ def read_lwostring(raw_name):
         name_len += 1
 
     if i > 0:
-        # Some plugins put non-text strings in the tags chunk.
-        name = raw_name[0:i].decode("utf-8", "ignore")
+        # Older versions of LightWave used the encoding of Windows. Some plugins
+        # put non-text strings in the tags chunk.
+        try:
+            name = raw_name[0:i].decode("utf-8")
+        except UnicodeDecodeError:
+            name = raw_name[0:i].decode("cp1252", "replace")
     else:
         name = ""
 
@@ -288,7 +298,7 @@ def read_layr(layr_bytes, object_layers, load_hidden):
     new_layr = _obj_layer()
     new_layr.index, flags = struct.unpack(">HH", layr_bytes[0:4])
 
-    if flags > 0 and not load_hidden:
+    if flags & 1 and not load_hidden:
         return False
 
     print("Reading Object Layer")
@@ -305,7 +315,7 @@ def read_layr(layr_bytes, object_layers, load_hidden):
     else:
         new_layr.name = "Layer %d" % (new_layr.index + 1)
 
-    if len(layr_bytes) == offset + 2:
+    if len(layr_bytes) >= offset + 2:
         (new_layr.parent_index,) = struct.unpack(">h", layr_bytes[offset : offset + 2])
 
     object_layers.append(new_layr)
@@ -385,7 +395,10 @@ def read_morph(morph_bytes, object_layers, is_abs):
         pnt = object_layers[-1].pnts[pnt_id]
 
         if is_abs:
-            deltas.append([pnt_id, pos[0], pos[2], pos[1]])
+            pivot = object_layers[-1].pivot
+            deltas.append(
+                [pnt_id, pos[0] - pivot[0], pos[2] - pivot[1], pos[1] - pivot[2]]
+            )
         else:
             # Swap the Y and Z to match Blender's pitch.
             deltas.append([pnt_id, pnt[0] + pos[0], pnt[1] + pos[2], pnt[2] + pos[1]])
@@ -549,7 +562,7 @@ def read_uv_vmad(uv_bytes, object_layers, last_pols_count):
         object_layers[-1].uvmaps_vmad[name] = dict(FaceMap=uv_coords)
 
 
-def read_weight_vmad(ew_bytes, object_layers):
+def read_weight_vmad(ew_bytes, object_layers, last_pols_count):
     """Read the VMAD Weight values."""
     chunk_len = len(ew_bytes)
     offset = 2
@@ -562,6 +575,7 @@ def read_weight_vmad(ew_bytes, object_layers):
     # normal pointing at you). This gives edges a 'direction' which is used
     # when it comes to storing CC edge weight values. The weight is given
     # to the point preceding the edge that the weight belongs to.
+    abs_pid = len(object_layers[-1].pols) - last_pols_count
     while offset < chunk_len:
         pnt_id, pnt_id_len = read_vx(ew_bytes[offset : offset + 4])
         offset += pnt_id_len
@@ -570,29 +584,24 @@ def read_weight_vmad(ew_bytes, object_layers):
         (weight,) = struct.unpack(">f", ew_bytes[offset : offset + 4])
         offset += 4
 
-        face_pnts = object_layers[-1].pols[pol_id]
-        try:
-            # Find the point's location in the polygon's point list
-            first_idx = face_pnts.index(pnt_id)
-        except:
+        face_pnts = object_layers[-1].pols[pol_id + abs_pid]
+        if pnt_id not in face_pnts:
             continue
 
-        # Then get the next point in the list, or wrap around to the first
-        if first_idx == len(face_pnts) - 1:
-            second_pnt = face_pnts[0]
-        else:
-            second_pnt = face_pnts[first_idx + 1]
+        # read_pols reverses the points, so the next one is before this one.
+        second_pnt = face_pnts[face_pnts.index(pnt_id) - 1]
 
         object_layers[-1].edge_weights["{0} {1}".format(second_pnt, pnt_id)] = weight
 
 
-def read_normal_vmad(norm_bytes, object_layers):
+def read_normal_vmad(norm_bytes, object_layers, last_pols_count):
     """Read the VMAD Split Vertex Normals"""
     chunk_len = len(norm_bytes)
     offset = 2
     name, name_len = read_lwostring(norm_bytes[offset:])
-    lnorms = {}
+    lnorms = object_layers[-1].lnorms
     offset += name_len
+    abs_pid = len(object_layers[-1].pols) - last_pols_count
 
     while offset < chunk_len:
         pnt_id, pnt_id_len = read_vx(norm_bytes[offset : offset + 4])
@@ -601,12 +610,9 @@ def read_normal_vmad(norm_bytes, object_layers):
         offset += pol_id_len
         norm = struct.unpack(">fff", norm_bytes[offset : offset + 12])
         offset += 12
-        if not (pol_id in lnorms.keys()):
-            lnorms[pol_id] = []
-        lnorms[pol_id].append([pnt_id, norm[0], norm[2], norm[1]])
-
-    print(f"LENGTH {len(lnorms.keys())}")
-    object_layers[-1].lnorms = lnorms
+        lnorms.setdefault(pol_id + abs_pid, []).append(
+            [pnt_id, norm[0], norm[2], norm[1]]
+        )
 
 
 def read_pols(pol_bytes, object_layers):
@@ -637,32 +643,30 @@ def read_pols_5(pol_bytes, object_layers):
     Read the polygons, each one is just a list of point indexes.
     But it also includes the surface index.
     """
-    print(f"\tReading Layer ({object_layers[-1].name}) Polygons")
+    layer = object_layers[-1]
+    print(f"\tReading Layer ({layer.name}) Polygons")
     offset = 0
     chunk_len = len(pol_bytes)
-    old_pols_count = len(object_layers[-1].pols)
-    poly = 0
+    old_pols_count = len(layer.pols)
 
     while offset < chunk_len:
         (pnts_count,) = struct.unpack(">H", pol_bytes[offset : offset + 2])
         offset += 2
-        all_face_pnts = []
-        for j in range(pnts_count):
-            (face_pnt,) = struct.unpack(">H", pol_bytes[offset : offset + 2])
+        end = offset + 2 * pnts_count
+        points = list(struct.unpack(f">{pnts_count}H", pol_bytes[offset:end]))
+        points.reverse()
+        (sid,) = struct.unpack(">h", pol_bytes[end : end + 2])
+        offset = end + 2
+
+        # Surfaces are numbered from 1.
+        if sid != 0:
+            layer.surf_tags.setdefault(abs(sid) - 1, []).append(len(layer.pols))
+        layer.pols.append(points)
+        if sid < 0:
+            # The number of detail polygons, which follow like any other polygon.
             offset += 2
-            all_face_pnts.append(face_pnt)
-        all_face_pnts.reverse()
 
-        object_layers[-1].pols.append(all_face_pnts)
-        (sid,) = struct.unpack(">h", pol_bytes[offset : offset + 2])
-        offset += 2
-        sid = abs(sid) - 1
-        if sid not in object_layers[-1].surf_tags:
-            object_layers[-1].surf_tags[sid] = []
-        object_layers[-1].surf_tags[sid].append(poly)
-        poly += 1
-
-    return len(object_layers[-1].pols) - old_pols_count
+    return len(layer.pols) - old_pols_count
 
 
 def read_bones(bone_bytes, lwo):
@@ -835,33 +839,66 @@ def _read_lwo3_entry(entry_data):
     return name, value
 
 
-def _read_lwo3_texture(entry_data, default_channel):
-    image_chunks = list(_find_lwo3_blocks(entry_data, b"IMAG"))
-    if not image_chunks:
-        return None
+_TEXTURE_PLACEMENT = {b"CNTR": "center", b"SIZE": "size", b"ROTA": "rotation"}
+
+
+def _read_lwo3_layer_blocks(data):
+    """Return the blocks of a texture layer by name.
+
+    A form counts as the unnamed block in it, that has its value.
+    """
+    blocks = {}
+    for name, block_data in _iter_lwo3_blocks(data):
+        if name == b"FORM":
+            name, form_data = block_data[:4], block_data[4:]
+            if name not in {b"IMAP", b"PROC", b"GRAD", b"SHDR", b"TMAP"}:
+                form_data = dict(_iter_lwo3_blocks(form_data)).get(b"    ", b"")
+            block_data = form_data
+        blocks[name] = block_data
+    return blocks
+
+
+def _read_lwo3_texture(layer_data, channel):
+    """Read one texture layer, a BLOK. Return None if it has no image."""
+    blocks = _read_lwo3_layer_blocks(layer_data)
+    if b"IMAP" not in blocks:
+        return None  # A procedural or a gradient
 
     texture = _surf_texture()
-    texture.channel = default_channel
-    texture.clipid, _ = read_vx(image_chunks[-1])
+    texture.channel = channel
+    texture.clipid, _ = read_vx(blocks.get(b"IMAG", b"\0\0"))
     if texture.clipid == 0:
         return None
 
-    vmap_chunks = list(_find_lwo3_blocks(entry_data, b"VMAP"))
-    if vmap_chunks:
-        texture.uvname, _ = read_lwostring(vmap_chunks[-1])
+    header = _read_lwo3_layer_blocks(blocks[b"IMAP"])
+    texture.ordinal = header.get(b"    ", b"").split(b"\0")[0]
+    if len(header.get(b"OPAC", b"")) >= 6:
+        texture.opactype, texture.opac = struct.unpack(">Hf", header[b"OPAC"][:6])
+    if len(header.get(b"ENAB", b"")) >= 2:
+        texture.enab = bool(struct.unpack(">H", header[b"ENAB"][:2])[0])
+    if len(header.get(b"NEGA", b"")) >= 2:
+        texture.nega = bool(struct.unpack(">H", header[b"NEGA"][:2])[0])
 
-    projection_chunks = list(_find_lwo3_blocks(entry_data, b"PROJ"))
-    if projection_chunks and len(projection_chunks[-1]) >= 2:
-        texture.projection = struct.unpack(">H", projection_chunks[-1][:2])[0]
+    for name, attribute in {
+        b"PROJ": "projection",
+        b"AXIS": "axis",
+        b"WRAP": "wrap",
+    }.items():
+        if len(blocks.get(name, b"")) >= 2:
+            setattr(texture, attribute, struct.unpack(">H", blocks[name][:2])[0])
+    if b"VMAP" in blocks:
+        texture.uvname, _ = read_lwostring(blocks[b"VMAP"])
 
-    enabled_chunks = list(_find_lwo3_blocks(entry_data, b"ENAB"))
-    if enabled_chunks and len(enabled_chunks[-1]) >= 2:
-        texture.enab = bool(struct.unpack(">H", enabled_chunks[-1][:2])[0])
-
-    negative_chunks = list(_find_lwo3_blocks(entry_data, b"NEGA"))
-    if negative_chunks and len(negative_chunks[-1]) >= 2:
-        texture.nega = bool(struct.unpack(">H", negative_chunks[-1][:2])[0])
-
+    texture.repeat = tuple(
+        struct.unpack(">f", blocks[name][:4])[0] or 1.0
+        if len(blocks.get(name, b"")) >= 4
+        else 1.0
+        for name in (b"WRPW", b"WRPH")
+    )
+    placement = _read_lwo3_layer_blocks(blocks.get(b"TMAP", b""))
+    for name, attribute in _TEXTURE_PLACEMENT.items():
+        if len(placement.get(name, b"")) >= 12:
+            setattr(texture, attribute, struct.unpack(">fff", placement[name][:12]))
     return texture
 
 
@@ -922,7 +959,8 @@ def read_surf_3(surf_bytes, lwo):
     smoothing_chunks = list(_find_lwo3_blocks(surface_data, b"SMAN"))
     if smoothing_chunks and len(smoothing_chunks[-1]) >= 4:
         smoothing_angle = struct.unpack(">f", smoothing_chunks[-1][:4])[0]
-        surf.smooth = smoothing_angle >= 0.0
+        surf.angle = smoothing_angle
+        surf.smooth = smoothing_angle > 0.0
 
     side_chunks = list(_find_lwo3_blocks(surface_data, b"SIDE"))
     if side_chunks and len(side_chunks[-1]) >= 2:
@@ -949,6 +987,7 @@ def read_surf_3(surf_bytes, lwo):
         "Diffuse": "DIFF",
         "Luminosity": "LUMI",
         "Specular": "SPEC",
+        "Glossiness": "GLOS",
         "Reflection": "REFL",
         "Transparency": "TRAN",
         "Bump": "BUMP",
@@ -966,138 +1005,73 @@ def read_surf_3(surf_bytes, lwo):
 
         channel = texture_channels.get(entry_name)
         if channel is not None:
-            texture = _read_lwo3_texture(entry_data, channel)
-            if texture is not None:
-                surf.textures.setdefault(channel, []).append(texture)
+            for layer_data in _find_lwo3_forms(entry_data, b"BLOK"):
+                texture = _read_lwo3_texture(layer_data, channel)
+                if texture is not None:
+                    surf.textures.setdefault(channel, []).append(texture)
 
     lwo.surfs[surf.name] = surf
 
 
-def read_texture(surf_bytes, offset, subchunk_len, debug=False):
+def _iter_lwo2_blocks(data):
+    """Yield the blocks of a chunk, which have 16-bit lengths."""
+    offset = 0
+    while offset + 6 <= len(data):
+        block_name, block_len = struct.unpack(">4sH", data[offset : offset + 6])
+        offset += 6
+        yield block_name, data[offset : offset + block_len]
+        offset += block_len + (block_len & 1)
+
+
+def read_texture(block_data):
+    """Read one texture layer, a BLOK of an LWO2 surface."""
     texture = _surf_texture()
-    ordinal, ord_len = read_lwostring(surf_bytes[offset + 4 :])
-    suboffset = 6 + ord_len
-    while suboffset < subchunk_len:
-        (subsubchunk_name,) = struct.unpack(
-            "4s", surf_bytes[offset + suboffset : offset + suboffset + 4]
-        )
-        suboffset += 4
-        (subsubchunk_len,) = struct.unpack(
-            ">H", surf_bytes[offset + suboffset : offset + suboffset + 2]
-        )
-        suboffset += 2
-        if subsubchunk_name == b"CHAN":
-            (texture.channel,) = struct.unpack(
-                "4s",
-                surf_bytes[offset + suboffset : offset + suboffset + 4],
-            )
-            texture.channel = texture.channel.decode("ascii")
-        elif subsubchunk_name == b"OPAC":
-            (texture.opactype,) = struct.unpack(
-                ">H",
-                surf_bytes[offset + suboffset : offset + suboffset + 2],
-            )
-            (texture.opac,) = struct.unpack(
-                ">f",
-                surf_bytes[offset + suboffset + 2 : offset + suboffset + 6],
-            )
-            # print("opactype",opactype)
-        elif subsubchunk_name == b"ENAB":
-            (texture.enab,) = struct.unpack(
-                ">H",
-                surf_bytes[offset + suboffset : offset + suboffset + 2],
-            )
-        elif subsubchunk_name == b"IMAG":
-            (texture.clipid,) = struct.unpack(
-                ">H",
-                surf_bytes[offset + suboffset : offset + suboffset + 2],
-            )
-        elif subsubchunk_name == b"PROJ":
-            (texture.projection,) = struct.unpack(
-                ">H",
-                surf_bytes[offset + suboffset : offset + suboffset + 2],
-            )
-        elif subsubchunk_name == b"VMAP":
-            texture.uvname, name_len = read_lwostring(surf_bytes[offset + suboffset :])
-            # print(f"VMAP {texture.uvname} {name_len}")
-        elif subsubchunk_name == b"FUNC":  # This is the procedural
-            texture.func, name_len = read_lwostring(surf_bytes[offset + suboffset :])
-        elif subsubchunk_name == b"NEGA":
-            (texture.nega,) = struct.unpack(
-                ">H",
-                surf_bytes[offset + suboffset : offset + suboffset + 2],
-            )
-        elif subsubchunk_name == b"TMAP":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name} {subchunk_len}")
-        #                 xx, = struct.unpack(
-        #                     ">H",
-        #                     surf_bytes[offset + suboffset:offset + suboffset + 2],
-        #                 )
-        #                 print(xx)
-        elif subsubchunk_name == b"AXIS":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name} {subchunk_len}")
-        #                 xx,= struct.unpack(
-        #                     ">H",
-        #                     surf_bytes[offset + suboffset:offset + suboffset + 2],
-        #                 )
-        #                 print(xx)
-        elif subsubchunk_name == b"WRAP":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"WRPW":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"WRPH":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"AAST":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"PIXB":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"VALU":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"TAMP":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"STCK":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"PNAM":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"INAM":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"GRST":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"GREN":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"GRPT":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"IKEY":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        elif subsubchunk_name == b"FKEY":
-            if DEBUG:
-                print(f"SubSubBlock: {subsubchunk_name}")
-        else:
-            print(f"Unimplemented SubSubBlock: {subsubchunk_name}")
-            if DEBUG:
-                raise Exception(
-                    "Unimplemented SubSubBlock: {}".format(subsubchunk_name)
-                )
-        suboffset += subsubchunk_len
+    blocks = _iter_lwo2_blocks(block_data)
+    block_type, header = next(blocks, (b"", b""))
+    if block_type not in {b"IMAP", b"PROC", b"SHDR", b"GRAD"}:
+        print(f"Unimplemented texture type: {block_type}")
+        return None
+
+    texture.type = block_type.decode("ascii")
+    # The header starts with a string of any length.
+    _, ordinal_len = read_lwostring(header)
+    texture.ordinal = header[: header.find(b"\0")]
+    for name, data in _iter_lwo2_blocks(header[ordinal_len:]):
+        if name == b"CHAN":
+            texture.channel = data[:4].decode("ascii", "replace")
+        elif name == b"OPAC":
+            texture.opactype, texture.opac = struct.unpack(">Hf", data[:6])
+        elif name == b"ENAB":
+            texture.enab = bool(struct.unpack(">H", data[:2])[0])
+        elif name == b"NEGA":
+            texture.nega = bool(struct.unpack(">H", data[:2])[0])
+
+    repeat = [1.0, 1.0]
+    for name, data in blocks:
+        if name == b"IMAG":
+            texture.clipid, _ = read_vx(data)
+        elif name == b"PROJ":
+            (texture.projection,) = struct.unpack(">H", data[:2])
+        elif name == b"AXIS":
+            (texture.axis,) = struct.unpack(">H", data[:2])
+        elif name == b"VMAP":
+            texture.uvname, _ = read_lwostring(data)
+        elif name == b"FUNC":  # This is the procedural
+            texture.func, _ = read_lwostring(data)
+        elif name == b"WRAP":
+            (texture.wrap,) = struct.unpack(">H", data[:2])
+        elif name == b"WRPW":
+            repeat[0] = struct.unpack(">f", data[:4])[0] or 1.0
+        elif name == b"WRPH":
+            repeat[1] = struct.unpack(">f", data[:4])[0] or 1.0
+        elif name == b"NEGA":
+            texture.nega = bool(struct.unpack(">H", data[:2])[0])
+        elif name == b"TMAP":
+            for place_name, place_data in _iter_lwo2_blocks(data):
+                attribute = _TEXTURE_PLACEMENT.get(place_name)
+                if attribute is not None:
+                    setattr(texture, attribute, struct.unpack(">fff", place_data[:12]))
+    texture.repeat = tuple(repeat)
     return texture
 
 
@@ -1160,33 +1134,15 @@ def read_surf(surf_bytes, lwo):
             (surf.shrp,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
 
         elif subchunk_name == b"SMAN":
-            (s_angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-            # print(s_angle)
-            if s_angle > 0.0:
-                surf.smooth = True
+            (surf.angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
+            surf.smooth = surf.angle > 0.0
         elif subchunk_name == b"BUMP":
             (surf.bump,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
 
         elif subchunk_name == b"BLOK":
-            (block_type,) = struct.unpack("4s", surf_bytes[offset : offset + 4])
-            texture = None
-            if (
-                block_type == b"IMAP"
-                or block_type == b"PROC"
-                or block_type == b"SHDR"
-                or block_type == b"GRAD"
-            ):
-                # print(surf.name, block_type)
-                texture = read_texture(surf_bytes, offset, subchunk_len)
-            else:
-                print(f"Unimplemented texture type: {block_type}")
-                if DEBUG:
-                    raise Exception("Unimplemented texture type: {}".format(block_type))
-            if None is not texture:
-                texture.type = block_type.decode("ascii")
-                if texture.channel not in surf.textures.keys():
-                    surf.textures[texture.channel] = []
-                surf.textures[texture.channel].append(texture)
+            texture = read_texture(surf_bytes[offset : offset + subchunk_len])
+            if texture is not None:
+                surf.textures.setdefault(texture.channel, []).append(texture)
         elif subchunk_name == b"VERS":
             pass
         elif subchunk_name == b"NODS":
@@ -1227,6 +1183,46 @@ def read_surf(surf_bytes, lwo):
     lwo.surfs[surf.name] = surf
 
 
+_LWOB_CHANNELS = {
+    b"CTEX": "COLR",
+    b"DTEX": "DIFF",
+    b"STEX": "SPEC",
+    b"RTEX": "REFL",
+    b"TTEX": "TRAN",
+    b"BTEX": "BUMP",
+    b"LTEX": "LUMI",
+}
+_LWOB_PROJECTIONS = {
+    "Planar Image Map": 0,
+    "Cylindrical Image Map": 1,
+    "Spherical Image Map": 2,
+    "Cubic Image Map": 3,
+}
+
+
+def _read_lwob_texture_block(texture, name, data):
+    """Read how a texture is placed. LWOB files have no UV maps."""
+    if name == b"TFLG":
+        (flags,) = struct.unpack(">H", data[:2])
+        texture.axis = 0 if flags & 1 else 1 if flags & 2 else 2
+        texture.nega = bool(flags & 16)
+    elif name == b"TSIZ":
+        texture.size = struct.unpack(">fff", data[:12])
+    elif name == b"TCTR":
+        texture.center = struct.unpack(">fff", data[:12])
+    elif name == b"TOPC":
+        (texture.opac,) = struct.unpack(">f", data[:4])
+    elif name == b"TWRP":
+        (texture.wrap,) = struct.unpack(">H", data[:2])
+    elif name == b"TFP0":
+        texture.repeat = (struct.unpack(">f", data[:4])[0] or 1.0, texture.repeat[1])
+    elif name == b"TFP1":
+        texture.repeat = (texture.repeat[0], struct.unpack(">f", data[:4])[0] or 1.0)
+    else:
+        return False
+    return True
+
+
 def read_surf_5(surf_bytes, lwo, dirpath=None):
     """Read the object's surface data."""
     if len(lwo.surfs) == 0:
@@ -1237,6 +1233,7 @@ def read_surf_5(surf_bytes, lwo, dirpath=None):
     if len(name) != 0:
         surf.name = name
 
+    texture = None
     offset = name_len
     chunk_len = len(surf_bytes)
     while offset < chunk_len:
@@ -1274,42 +1271,32 @@ def read_surf_5(surf_bytes, lwo, dirpath=None):
             (surf.rind,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
 
         elif subchunk_name == b"GLOS":
-            (surf.glos,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
+            # The exponent of the highlight, from 16 (low) to 1024 (maximum). LWO2
+            # has the same range from 0.2 to 0.8.
+            (exponent,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
+            surf.glos = max((math.log2(max(exponent, 1)) - 2.0) / 10.0, 0.0)
 
         elif subchunk_name == b"SMAN":
-            (s_angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
-            if s_angle > 0.0:
-                surf.smooth = True
+            (surf.angle,) = struct.unpack(">f", surf_bytes[offset : offset + 4])
+            surf.smooth = surf.angle > 0.0
 
-        elif subchunk_name in [
-            b"CTEX",
-            b"DTEX",
-            b"STEX",
-            b"RTEX",
-            b"TTEX",
-            b"BTEX",
-            b"LTEX",
-        ]:
-            texture = None
+        elif subchunk_name in _LWOB_CHANNELS:
+            texture = _surf_texture()
+            texture.channel = _LWOB_CHANNELS[subchunk_name]
+            texture.func, _ = read_lwostring(surf_bytes[offset:])
+            texture.projection = _LWOB_PROJECTIONS.get(texture.func, 0)
 
         elif subchunk_name == b"TIMG":
-            path, path_len = read_lwostring(surf_bytes[offset:])
-            if path == "(none)":
-                continue
+            path, _ = read_lwostring(surf_bytes[offset:])
+            if texture is not None and path != "(none)":
+                texture.clipid = len(lwo.clips) + 1
+                lwo.clips[texture.clipid] = path
+                surf.textures.setdefault(texture.channel, []).append(texture)
 
-            texture = _surf_texture_5()
-            lwo.clips[texture.id] = path
-            surf.textures_5.append(texture)
-
-        elif subchunk_name == b"TFLG":
-            if texture:
-                (mapping,) = struct.unpack(">h", surf_bytes[offset : offset + 2])
-                if mapping & 1:
-                    texture.X = True
-                elif mapping & 2:
-                    texture.Y = True
-                elif mapping & 4:
-                    texture.Z = True
+        elif texture is not None and _read_lwob_texture_block(
+            texture, subchunk_name, surf_bytes[offset : offset + subchunk_len]
+        ):
+            pass
         elif subchunk_name == b"FLAG":
             pass  # SKIPPING
         elif subchunk_name == b"VLUM":
@@ -1345,12 +1332,6 @@ class lwoObject:
         self.tags = []
         self.clips = {}
         self.images = []
-
-        self.allow_images_missing = False
-        self.absfilepath = True
-        self.cwd = os.getcwd()
-
-        # self.read()
 
     def __eq__(self, x):
         __slots__ = (
@@ -1416,60 +1397,18 @@ class lwoObject:
         d["images"] = (self.images,)
         pprint(d)
 
-    @property
-    def search_paths(self):
-        paths = [self.dirpath]
-        for s in self.ch.search_paths:
-            if not re.search("^/", s) and not re.search("^.:", s):
-                x = os.path.join(self.dirpath, s)
-                y = os.path.abspath(x)
-                paths.append(y)
-            else:
-                paths.append(s)
-        return paths
-
     def resolve_clips(self):
-        files = {}
-        for search_path in self.search_paths:
-            if not os.path.isdir(search_path):
-                continue
-            if self.ch.recursive:
-                entries = (
-                    os.path.join(root, filename)
-                    for root, _, filenames in os.walk(search_path)
-                    for filename in filenames
-                )
-            else:
-                entries = (
-                    entry.path
-                    for entry in os.scandir(search_path)
-                    if entry.is_file()
-                )
-            for filepath in entries:
-                files.setdefault(os.path.basename(filepath).casefold(), filepath)
-
-        for c_id in self.clips:
-            clip = self.clips[c_id]
-            normalized_clip = clip.replace("\\", os.sep).replace("/", os.sep)
-            imagefile = os.path.basename(clip.replace("\\", os.sep))
-            direct_path = normalized_clip
-            if not os.path.isabs(direct_path):
-                direct_path = os.path.join(self.dirpath, direct_path)
-            if os.path.isfile(direct_path):
-                ifile = direct_path
-            else:
-                ifile = files.get(imagefile.casefold())
-            if ifile is not None:
-                ifile = os.path.abspath(ifile) if self.absfilepath else os.path.relpath(ifile)
-                if ifile not in self.images:
-                    self.images.append(ifile)
-            self.ch.images[c_id] = ifile
-
-        for c_id in self.clips:
-            if None is self.ch.images[c_id] and not self.ch.cancel_search:
-                raise lwoNoImageFoundException(
-                    'Can\'t find filepath for image: "{}"'.format(self.clips[c_id])
-                )
+        """Look for the images, and return the stored paths of the missing ones."""
+        finder = ImageFinder(self.filename, self.ch.search_paths, self.ch.recursive)
+        missing = []
+        for c_id, clip in self.clips.items():
+            image_path = finder.find(clip)
+            self.ch.images[c_id] = image_path
+            if image_path is None:
+                missing.append(clip)
+            elif image_path not in self.images:
+                self.images.append(image_path)
+        return missing
 
     def validate_lwo(self):
         print(f"Validating LWO: {self.filename}")
@@ -1486,9 +1425,6 @@ class lwoObject:
                         print(f"\tci={ci}, not present in self.clips.keys():")
                         self.ch.images[ci] = None
                     texture.image = self.ch.images[ci]
-            for texture in surf_data.textures_5:
-                ci = texture.id
-                texture.image = self.ch.images[ci]
 
     def read_lwo2(self, format_name="LWO2"):
         """Read LWO2 geometry and LWO3's compatible geometry chunks."""
@@ -1502,6 +1438,14 @@ class lwoObject:
                 rootchunk = Chunk(self.f)
             except EOFError:
                 break
+
+            if (
+                rootchunk.chunkname in {b"PNTS", b"POLS", b"VMAP", b"VMAD", b"PTAG"}
+                and self.handle_layer
+                and not self.layers
+            ):
+                # The layer chunk is optional.
+                self.layers.append(_first_layer())
 
             if rootchunk.chunkname == b"TAGS":
                 read_tags(rootchunk.read(), self)
@@ -1541,9 +1485,13 @@ class lwoObject:
                     read_color_vmad(rootchunk.read(), self.layers, self.last_pols_count)
                 elif vmad_type == b"WGHT":
                     # We only read the Edge Weight map if it's there.
-                    read_weight_vmad(rootchunk.read(), self.layers)
+                    read_weight_vmad(
+                        rootchunk.read(), self.layers, self.last_pols_count
+                    )
                 elif vmad_type == b"NORM":
-                    read_normal_vmad(rootchunk.read(), self.layers)
+                    read_normal_vmad(
+                        rootchunk.read(), self.layers, self.last_pols_count
+                    )
                 else:
                     print(f"Skipping vmad_type: {vmad_type}")
                     rootchunk.skip()
@@ -1634,24 +1582,13 @@ class lwoObject:
             elif rootchunk.chunkname == b"PNTS":
                 if len(self.layers) == 0:
                     # LWOB files have no LAYR chunk to set this up.
-                    nlayer = _obj_layer()
-                    nlayer.name = "Layer 1"
-                    self.layers.append(nlayer)
+                    self.layers.append(_first_layer())
                 read_pnts(rootchunk.read(), self.layers)
             elif rootchunk.chunkname == b"POLS":
                 self.last_pols_count = read_pols_5(rootchunk.read(), self.layers)
             elif rootchunk.chunkname == b"PCHS":
                 self.last_pols_count = read_pols_5(rootchunk.read(), self.layers)
                 self.layers[-1].has_subds = True
-            elif rootchunk.chunkname == b"PTAG":
-                (tag_type,) = struct.unpack("4s", rootchunk.read(4))
-                if tag_type == b"SURF":
-                    raise Exception("Missing commented out function")
-                #                     read_surf_tags_5(
-                #                         rootchunk.read(), self.layers, self.last_pols_count
-                #                     )
-                else:
-                    rootchunk.skip()
             elif rootchunk.chunkname == b"SURF":
                 read_surf_5(rootchunk.read(), self)
             else:
