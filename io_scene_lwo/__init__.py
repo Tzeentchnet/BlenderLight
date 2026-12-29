@@ -36,7 +36,7 @@ from .construct_mesh import build_objects
 bl_info = {
     "name": "BlenderLight: LightWave Object Importer",
     "author": "Kenneth Peters, Dave Keeshan, Ken Nign (Ken9), Gert De Roost",
-    "version": (2, 0, 0),
+    "version": (2, 1, 0),
     "blender": (5, 2, 0),
     "location": "File > Import > LightWave Object (.lwo)",
     "description": "Imports LWOB, LWO2, and LWO3 geometry, materials, maps, and Skelegons",
