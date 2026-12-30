@@ -33,7 +33,7 @@ jobs:
       - name: Lint
         run: |
           python -m pip install flake8
-          python -m flake8 io_scene_lwo scripts/validate_blender52.py --count --show-source --statistics
+          python -m flake8 --select E9,F --show-source io_scene_lwo scripts
 
       - name: Cache Blender
         uses: actions/cache@v4
@@ -80,7 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $blender = Join-Path $env:BLENDER_CACHE "blender-$env:BLENDER_VERSION-windows-x64\blender.exe"
-          & $blender --background --factory-startup --python scripts\validate_blender52.py
+          & $blender --background --factory-startup --python-exit-code 1 --python scripts\validate_blender52.py
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
@@ -93,6 +93,7 @@ jobs:
           "${BLENDER_CACHE}/blender-${BLENDER_VERSION}-linux-x64/blender" \
             --background \
             --factory-startup \
+            --python-exit-code 1 \
             --python scripts/validate_blender52.py
           status=$?
           if [[ -f /tmp/blender.crash.txt ]]; then

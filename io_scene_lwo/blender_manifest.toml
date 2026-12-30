@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blenderlight"
-version = "2.0.0"
+version = "2.1.0"
 name = "Lightwave Importer"
 tagline = "Import LightWave LWOB, LWO2, and LWO3 objects"
 maintainer = "Tzeentchnet"
@@ -14,6 +14,13 @@ blender_version_min = "5.2.0"
 
 license = [
   "SPDX:GPL-3.0-or-later",
+]
+copyright = [
+  "2026 Kenneth Peters",
+  "2019-2026 Dave Keeshan",
+  "2019 Douglas Kastle",
+  "2014 Gert De Roost",
+  "2010 Ken Nign",
 ]
 
 [permissions]

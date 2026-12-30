@@ -32,8 +32,7 @@ class Chunk:
 
         self.size_read += size
         if self.size_read == self.chunksize and self.chunksize % 2:
-            if len(self.file.read(1)) != 1:
-                raise EOFError("Truncated IFF chunk padding")
+            self.file.read(1)  # Some writers leave out the last padding byte.
         return data
 
     def skip(self):

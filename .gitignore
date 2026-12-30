@@ -3,8 +3,6 @@ __pycache__/
 
 .blender/
 .venv/
-blender_build/
-local_addon/
 
 dist/
 *.blend1

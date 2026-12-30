@@ -1,55 +1,78 @@
-# LightWave handler research
+# Open work and references
 
-Research date: 2026-11-16.
+This has what could be added to the importer next, how it differs from upstream, and
+where to look things up. Last checked on 2026-12-29. How LightWave files work is in the
+[other documents](README.md).
 
-This survey is used to prioritize BlenderLight format coverage. External
-implementations are treated as behavioral references only. No source code from
-K3D, Assimp, Three.js, or the other projects listed below is vendored into the
-add-on.
+## What could be added
 
-## Primary format references
+1. **LWO3 nodes.** Only the material node and the image layers in it are read. In
+   all six LWO3 test files, a Standard node is the only thing that is connected to
+   the surface, so this needs a sample file first. An Image node that is connected
+   to the material is the best place to start.
+2. **Gradients from LightWave.** Gradient layers work, but no test file has one, so
+   they were only tested with files that the validator writes. A real one would show
+   if our [guesses](materials.md#gradients) are right.
+3. **Color maps in materials.** They are imported, but no material uses them,
+   because the `VCOL` block of a surface isn't read.
+4. **Bones from LightWave.** Skelegons work, but no test file has them. A real one would
+   show if our [guess](geometry.md#bones) about their up direction is right. Their
+   weights (`BNWT`) aren't read.
+5. **Envelopes**, at least their value at the first frame.
+6. **Translucency, refraction blur, and diffuse sharpness.**
+7. **Scenes and export.** Both are large, and upstream has them.
 
-| Reference | Coverage and useful details | License/status |
-|---|---|---|
-| [LightWave SDK file formats](https://docs.lightwave3d.com/2025/sdk-file-formats.html) and [object format overview](https://docs.lightwave3d.com/2026/lightwave-object-format.html) | Authoritative EA-IFF basis, LWO2 specification, and LWO3's 32-bit nested `FORM` structure | Official documentation |
-| [Three.js LWOLoader](https://github.com/mrdoob/three.js/tree/dev/examples/jsm/loaders/lwo) | Separate LWO2/LWO3 parsers; nested forms, layers, UVs, morphs, clips, LWO3 node entries, and material conversion | MIT; loader deprecated since Three.js r185 but parser remains a valuable reference |
-| [Assimp LWO importer](https://github.com/assimp/assimp/tree/master/code/AssetLib/LWO) | Mature LWOB/LWO2 loader with LWO3 surface, clip, envelope, and nodal entry points; extensive public LWO fixture corpus | BSD 3-Clause-style Assimp license |
-| [K3D LightWave Object Viewer](https://www.kevs3d.co.uk/k3d2.html) | LightWave 4/5 and 6/7/8 multi-layer objects, core surface parameters, smoothing, and subpatch tessellation | LGPL-2.1; C# source released in 2005, predates LWO3 |
-| [LightWaveObjectViewer](https://github.com/laubryan/LightWaveObjectViewer) | Direct3D viewer with preliminary LWO3 support and a compact modern C++ parser | MIT |
+## Compared with upstream
 
-## Additional parsers and writers
+BlenderLight is a fork of
+[blender-import-lwo](https://github.com/nangtani/blender-import-lwo). This compares
+it with version 1.6.0.
 
-| Project | Relevance | License |
-|---|---|---|
-| [LogicalError/LWO-library](https://github.com/LogicalError/LWO-library) | Small C# LWO loader useful for cross-checking basic chunk boundaries | MIT |
-| [ipr/Lightwave-object-loader](https://github.com/ipr/Lightwave-object-loader) | C++ LWO2 parser with older LWOB handling | MIT-style |
-| [D-Lwo2Writer](https://github.com/shulc/D-Lwo2Writer) | Current clean-room LWO2 writer covering points, polygons, subpatches, surfaces, and surface tags; useful for round-trip fixtures | MIT |
-| [nangtani/lwo_strut](https://github.com/nangtani/lwo_strut) | Standalone Python extraction of the historical Blender parser | GPL-3.0 |
+| Upstream | BlenderLight |
+|---|---|
+| Looks for images around the object | Adapted, but only contacts a network server that a file names if the object is on it too |
+| Planar, cylindrical, spherical, and cubic projections | Adapted |
+| Procedural textures | Adapted |
+| Reflections and reflection images | Adapted, without the seam angle of the image |
+| Bump height from the size of the texture | Adapted |
+| Roughness from glossiness | Adapted |
+| Leaves out doubled polygons, fixes mirrored normals of Modo | Adapted |
+| Imports several files | Own code |
+| Cuts up polygons with holes | Own code, which keeps the shape of a bent polygon |
+| Option for a folder with images | Asks for the folder if images are missing |
+| Nodes in `LWO2` and `LWO3`: images, normal maps, and glass | Not included |
+| UV maps from projected images | Not included |
+| Amiga images (IFF/ILBM) | Not included |
+| Scenes (`.lws`) | Not included |
+| Export of objects and scenes | Not included |
 
-## Findings applied in BlenderLight 2.0
+## References
 
-1. LWO3 retains LWO2-compatible top-level geometry chunks (`LAYR`, `PNTS`,
-   `POLS`, `TAGS`, `PTAG`, `VMAP`, and `VMAD`).
-2. LWO3 moves clips and surfaces into 32-bit nested `FORM CLIP` and
-   `FORM SURF` blocks.
-3. Standard LWO3 material values are stored as named `FORM ENTR` values inside
-   the surface node data. BlenderLight maps core color, diffuse, luminosity,
-   specular, glossiness/roughness, reflection, transparency, refraction,
-   translucency, metallic, and bump values.
-4. LWO3 image-map entries still expose clip IDs and UV-map names, so the
-   importer can connect resolved images to Blender's Principled BSDF.
-5. Blender 5.2's attribute API and bundled NumPy allow topology and corner data
-   to be transferred in bulk without legacy `MeshEdge.crease` or per-element
-   assignment.
+### Format documents
 
-## Coverage priorities
+| Document | What it has |
+|---|---|
+| [LWO2](https://www.randelshofer.ch/animations/anims/ernie_wright/mywebpages.comcast.net/erniew/lwsdk/docs/filefmts/lwo2.html) | Every chunk and block, from the LightWave SDK of 2001. Upstream has a [Markdown copy](https://github.com/nangtani/blender-import-lwo/blob/main/docs/lwo2-file-format.md). |
+| [LWOB](https://www.oocities.org/tokyo/9996/fmtlwob.html), and an [older version](http://www.martinreddy.net/gfx/3d/LWOB.txt) | The surface blocks and their default values |
+| [LWLO](http://www.martinreddy.net/gfx/3d/LWLO.txt) | The layers of LightWave 5 objects |
+| [LWSC](https://www.randelshofer.ch/animations/anims/ernie_wright/mywebpages.comcast.net/erniew/lwsdk/docs/filefmts/lwsc.html) | Scene files, also from the SDK of 2001 |
+| [LightWave's page about LWO2 and LWO3](https://docs.lightwave3d.com/2026/lightwave-object-format.html) | Only an overview of the differences |
 
-1. Translate arbitrary LWO3 node connections, starting with Standard Surface,
-   Image, Bump, Normal, Mix, and Math nodes.
-2. Convert planar, cylindrical, spherical, and cubic projections into Blender
-   mapping nodes.
-3. Add LWO3 envelopes, gradients, and procedural-texture fallbacks.
-4. Extend polygon-tag handling for parts and selection sets.
-5. Evaluate LightWave scene (`.lws`) import separately from object import.
-6. Add an LWO2 writer and round-trip fixtures, using only compatible,
-   independently implemented behavior.
+We found no public document of `LWO3`. The one in the SDK of 2019 is no longer
+online. Use [our description](lwo3.md) and the code of the programs below instead.
+
+### Other programs
+
+Apart from upstream, BlenderLight has no code from these. They were only used to
+see how files are read.
+
+| Program | Reads | Good for | License |
+|---|---|---|---|
+| [lwo_strut](https://github.com/nangtani/lwo_strut) (Python) | `LWOB`, `LWLO`, `LWO2`, `LWO3`, and scenes | The parser that upstream uses, also for nodes | GPL-3.0 |
+| [Three.js](https://github.com/mrdoob/three.js/tree/r185/examples/jsm/loaders/lwo) (JavaScript) | `LWO2`, `LWO3` | LWO3 nodes. The link is to r185, because the loader will be removed in r195. | MIT |
+| [Assimp](https://github.com/assimp/assimp/tree/master/code/AssetLib/LWO) (C++) | `LWOB`, `LWO2`, `LWO3` | Surfaces and envelopes. Most of our test files are from it. | BSD-3-Clause |
+| [LightWaveObjectViewer](https://github.com/laubryan/LightWaveObjectViewer) (C++) | `LWO2`, some `LWO3` | A small parser that is easy to follow | MIT |
+| [K3D](https://www.kevs3d.co.uk/k3d2.html) (C#) | `LWOB`, `LWO2` | Subpatches | LGPL |
+| [Lightwave-object-loader](https://github.com/ipr/Lightwave-object-loader) (C++) | `LWOB`, `LWLO`, `LWO2` | Comparing chunks | MIT |
+| [LWO-library](https://github.com/LogicalError/LWO-library) (C#) | `LWOB`, `LWO2` | Comparing chunks | MIT |
+| [D-Lwo2Writer](https://github.com/shulc/D-Lwo2Writer) (D) | Writes `LWO2` | Making test files | MIT |
