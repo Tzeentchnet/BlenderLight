@@ -116,13 +116,3 @@ surfaces are different. [The structure of LWO3](lwo3.md) describes them.
 
 The documents that this compares with are listed in the
 [references](lightwave-handler-research.md#format-documents).
-
-## Known faults
-
-Both are about [bones](geometry.md#bones), which no test file has:
-
-- **The roll of a bone** is often wrong. It is made from the up direction in `BNUP`, but
-  a vertical bone gets the same roll for each of the four level directions.
-- **Bones in more than one `POLS` chunk** of a layer get the wrong names and rolls. Their
-  tags are counted from the first bone of the layer, not from the start of the last
-  chunk.

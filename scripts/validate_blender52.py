@@ -521,18 +521,24 @@ def validate_long_curves(folder):
 
 
 def validate_bones(folder):
-    """Skelegons become an armature. Their roll isn't checked, it has known faults."""
+    """Skelegons become an armature, and their up direction is the Z axis of the bone."""
+    points = [(0, 0, 0), (0, 1, 0), (0, 1, 2), (5, 0, 0), (5, 3, 0), (7, 0, 0), (13, 8, 0)]
+    names = ("Skin", "Hip", "Leg", "Arm", "Hand", "Tail")
     chunks = (
-        lwo.tags("Skin", "Hip", "Leg", "1 0 0"),
+        lwo.tags(*names, "1 0 0", "0 1 0", "0 0 1", "-1 0 0"),
         lwo.layer(pivot=(1, 2, 3), name="Body"),
-        lwo.points([(0, 0, 0), (0, 1, 0), (0, 1, 2), (5, 0, 0), (5, 3, 0)]),
+        lwo.points(points),
         lwo.polygons([(0, 1, 2)]),
         lwo.surface_tags([0]),
         # The second bone starts where the first one ends, and the third doesn't.
         lwo.polygons([(0, 1), (1, 2), (3, 4)], b"BONE"),
         lwo.surface_tags([1, 1, 1]),
         lwo.polygon_tags(b"BONE", {0: 1, 1: 2}),
-        lwo.polygon_tags(b"BNUP", {0: 3}),
+        lwo.polygon_tags(b"BNUP", {0: 6, 1: 7}),
+        # These tags are for the bones of this chunk.
+        lwo.polygons([(0, 1), (3, 4), (5, 6)], b"BONE"),
+        lwo.polygon_tags(b"BONE", {0: 3, 1: 4, 2: 5}),
+        lwo.polygon_tags(b"BNUP", {0: 8, 1: 9, 2: 7}),
         lwo.surface("Skin"),
     )
     obj = import_synthetic(folder, "bones.lwo", b"LWO2", *chunks)
@@ -544,22 +550,29 @@ def validate_bones(folder):
         bone.name: (
             bone.parent.name if bone.parent else None,
             *(armature.matrix_world @ end for end in (bone.head_local, bone.tail_local)),
+            bone.matrix_local.to_3x3().col[2],
         )
         for bone in armature.data.bones
     }
-    # The places are the ones in the file, with Y and Z swapped.
+    # The places and directions are the ones in the file, with Y and Z swapped.
     expected = {
-        "Hip": (None, (0, 0, 0), (0, 0, 1)),
-        "Leg": ("Hip", (0, 0, 1), (0, 2, 1)),
-        "Bone": (None, (5, 0, 0), (5, 0, 3)),
+        "Hip": (None, (0, 0, 0), (0, 0, 1), (1, 0, 0)),
+        "Leg": ("Hip", (0, 0, 1), (0, 2, 1), (0, 0, 1)),
+        "Bone": (None, (5, 0, 0), (5, 0, 3), None),
+        "Arm": (None, (0, 0, 0), (0, 0, 1), (0, 1, 0)),
+        "Hand": (None, (5, 0, 0), (5, 0, 3), (-1, 0, 0)),
+        # Its up direction isn't at a right angle, so the bone only leans that way.
+        "Tail": (None, (7, 0, 0), (13, 0, 8), (-0.8, 0, 0.6)),
     }
     require(found.keys() == expected.keys(), f"the bones are {sorted(found)}")
-    for name, (parent, head, tail) in expected.items():
+    for name, (parent, head, tail, up) in expected.items():
         require(found[name][0] == parent, f"the parent of {name} is {found[name][0]}")
         require(
             close(found[name][1], head) and close(found[name][2], tail),
             f"{name} goes from {found[name][1][:]} to {found[name][2][:]}",
         )
+        if up is not None:
+            require(close(found[name][3], up), f"up is {found[name][3][:]} for {name}")
 
     import_synthetic(folder, "bones.lwo", b"LWO2", *chunks, SKEL_TO_ARM=False)
     kinds = {obj.type for obj in bpy.data.objects}

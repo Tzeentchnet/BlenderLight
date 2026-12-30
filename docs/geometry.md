@@ -131,7 +131,8 @@ first point to its second.
 
 - A bone gets the one before it as its parent, if it starts where that one ends.
 - `PTAG` of the type `BONE` has the name, and `BNUP` has the up direction as text with
-  three numbers. The roll of the bone is made from it, but often it is wrong, see
-  [Known faults](file-formats.md#known-faults).
+  three numbers. The bone is rolled so that its Z axis in Blender points that way.
+- **This direction is a guess.** The documents don't mention `BNUP`. BlenderLight takes
+  the numbers as X, Y, and Z in LightWave's axes.
 - **No test file has skelegons.** They were only tested with a file that the validator
   writes.

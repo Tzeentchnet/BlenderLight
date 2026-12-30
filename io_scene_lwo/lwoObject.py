@@ -684,10 +684,11 @@ def read_pols_5(pol_bytes, object_layers):
 
 
 def read_bones(bone_bytes, lwo):
-    """Read the layer's skelegons."""
+    """Read the layer's skelegons, and return their number."""
     # print(f"\tReading Layer ({object_layers[-1].name}) Bones")
     offset = 0
     bones_count = len(bone_bytes)
+    old_bones_count = len(lwo.layers[-1].bones)
 
     while offset < bones_count:
         (pnts_count,) = struct.unpack(">H", bone_bytes[offset : offset + 2])
@@ -701,8 +702,10 @@ def read_bones(bone_bytes, lwo):
 
         lwo.layers[-1].bones.append(all_bone_pnts)
 
+    return len(lwo.layers[-1].bones) - old_bones_count
 
-def read_bone_tags(tag_bytes, lwo, type):
+
+def read_bone_tags(tag_bytes, lwo, type, last_bones_count):
     """Read the bone name or roll tags."""
     offset = 0
     chunk_len = len(tag_bytes)
@@ -714,12 +717,14 @@ def read_bone_tags(tag_bytes, lwo, type):
     else:
         return
 
+    # The numbers start at the last bones that were read.
+    first = len(lwo.layers[-1].bones) - last_bones_count
     while offset < chunk_len:
         pid, pid_len = read_vx(tag_bytes[offset : offset + 4])
         offset += pid_len
         (tid,) = struct.unpack(">H", tag_bytes[offset : offset + 2])
         offset += 2
-        bone_dict[pid] = lwo.tags[tid]
+        bone_dict[first + pid] = lwo.tags[tid]
 
 
 def _iter_polygon_tags(tag_bytes, layer, last_pols_count):
@@ -1459,6 +1464,7 @@ class lwoObject:
         # The maps and tags of polygons belong to the last ones before them, also
         # if those have a type that isn't read.
         self.last_pols_are_faces = False
+        self.last_bones_count = 0
         print(f"Importing LWO: {self.filename}\n{format_name} Format")
 
         while True:
@@ -1535,7 +1541,7 @@ class lwoObject:
                     if face_type != b"FACE":
                         self.layers[-1].has_subds = True
                 elif face_type == b"BONE":
-                    read_bones(rootchunk.read(), self)
+                    self.last_bones_count = read_bones(rootchunk.read(), self)
                 elif face_type == b"CURV":
                     read_curves(rootchunk.read(), self.layers[-1])
                 else:
@@ -1547,7 +1553,9 @@ class lwoObject:
                 tags = rootchunk.read()
                 if tag_type in (b"BNUP", b"BONE"):
                     if self.ch.skel_to_arm:
-                        read_bone_tags(tags, self, tag_type.decode("ascii"))
+                        read_bone_tags(
+                            tags, self, tag_type.decode("ascii"), self.last_bones_count
+                        )
                 elif not self.last_pols_are_faces:
                     pass  # Those of bones, curves and metaballs aren't used.
                 elif tag_type == b"SURF":

@@ -733,13 +733,10 @@ def build_armature(layer_data, bones):
         nb.tail = layer_data.pnts[layer_data.bones[skb_idx][1]]
 
         if skb_idx in layer_data.bone_rolls:
-            xyz = layer_data.bone_rolls[skb_idx].split(" ")
-            vec = mathutils.Vector((float(xyz[0]), float(xyz[1]), float(xyz[2])))
-            quat = vec.to_track_quat("Y", "Z")
-            nb.roll = max(quat.to_euler("YZX"))
-            if nb.roll == 0.0:
-                nb.roll = min(quat.to_euler("YZX")) * -1
-            # YZX order seems to produce the correct roll value.
+            # The up direction as text, in LightWave's axes. It isn't documented, this
+            # takes it as the side of the bone that Blender's Z axis is on.
+            x, y, z = map(float, layer_data.bone_rolls[skb_idx].split()[:3])
+            nb.align_roll((x, z, y))
         else:
             nb.roll = 0.0
 
