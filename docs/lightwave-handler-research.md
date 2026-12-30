@@ -15,8 +15,9 @@ where to look things up. Last checked on 2026-12-29. How LightWave files work is
    if our [guesses](materials.md#gradients) are right.
 3. **Color maps in materials.** They are imported, but no material uses them,
    because the `VCOL` block of a surface isn't read.
-4. **Curves with more than 1023 points.** They come out wrong, see
-   [Known faults](file-formats.md#known-faults).
+4. **The roll of bones, and bones in more than one chunk.** They come out wrong, see
+   [Known faults](file-formats.md#known-faults). A file from LightWave with skelegons
+   would show what the up direction means.
 5. **Envelopes**, at least their value at the first frame.
 6. **Translucency, refraction blur, and diffuse sharpness.**
 7. **Scenes and export.** Both are large, and upstream has them.

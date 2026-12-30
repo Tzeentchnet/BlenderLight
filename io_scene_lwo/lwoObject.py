@@ -605,14 +605,16 @@ def read_curves(curve_bytes, layer):
     """Read the curves of an LWO2 file."""
     offset = 0
     while offset < len(curve_bytes):
-        (count,) = struct.unpack(">H", curve_bytes[offset : offset + 2])
+        (flags,) = struct.unpack(">H", curve_bytes[offset : offset + 2])
         offset += 2
+        # The number has 14 bits, and the two controls are in the middle of it.
+        count = flags & 0x03FF | (flags & 0xF000) >> 2
         points = []
-        for _ in range(count & 0x03FF):
+        for _ in range(count):
             point, size = read_vx(curve_bytes[offset : offset + 4])
             offset += size
             points.append(point)
-        _add_curve(layer, points, *(count & control for control in _CURVE_CONTROLS))
+        _add_curve(layer, points, *(flags & control for control in _CURVE_CONTROLS))
 
 
 def read_curves_5(curve_bytes, layer):

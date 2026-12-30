@@ -57,7 +57,13 @@ def layer(index=0, pivot=(0, 0, 0), name="", parent=-1):
 
 
 def polygons(faces, kind=b"FACE", flags=0):
-    return chunk(b"POLS", kind + b"".join(shorts(len(f) | flags, *f) for f in faces))
+    data = b""
+    for face in faces:
+        # Only curves can have more than 1023 points. The flags are in bits 10 and 11,
+        # so the rest of the number starts at bit 12.
+        rest, count = divmod(len(face), 1024)
+        data += shorts(rest << 12 | flags | count, *face)
+    return chunk(b"POLS", kind + data)
 
 
 def polygon_tags(kind, tags):

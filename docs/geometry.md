@@ -65,6 +65,15 @@ edge.
 | `LWO2` | `0x0400` in the number of points | `0x0800` in the number of points |
 | `LWOB` | Bit 0 of the flags | Bit 1 of the flags |
 
+A curve in `LWO2` can have up to 16383 points, and any other polygon 1023. The document
+says that the four highest bits belong to the number, but not how. BlenderLight puts them
+in front of the ten lowest ones:
+
+number = (value & `0x03FF`) + ((value & `0xF000`) >> 2)
+
+No test file has a curve in `LWO2`, so this was only tested with files that the validator
+writes.
+
 ## Maps
 
 | Map | In Blender |
@@ -122,6 +131,7 @@ first point to its second.
 
 - A bone gets the one before it as its parent, if it starts where that one ends.
 - `PTAG` of the type `BONE` has the name, and `BNUP` has the up direction as text with
-  three numbers. The roll of the bone is made from it.
-- **No test file has skelegons**, and the validator has no check for them. They were only
-  tried with a small file that we wrote.
+  three numbers. The roll of the bone is made from it, but often it is wrong, see
+  [Known faults](file-formats.md#known-faults).
+- **No test file has skelegons.** They were only tested with a file that the validator
+  writes.

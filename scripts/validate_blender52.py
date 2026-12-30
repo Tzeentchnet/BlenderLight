@@ -497,6 +497,75 @@ def validate_other_polygons(folder):
     require(loose == {(4, 5), (5, 7)}, f"the edges of the LWOB curve are {loose}")
 
 
+def validate_long_curves(folder):
+    """A curve can have more points than a face, up to 16383."""
+    for count in (1023, 1024, 5000, 16383):
+        # The last three points are for a second curve, to see where the first one ends.
+        points = [(x, 0, 0) for x in range(count + 3)]
+        long, short = tuple(range(count)), tuple(range(count, count + 3))
+        obj = import_synthetic(
+            folder,
+            "long_curve.lwo",
+            b"LWO2",
+            lwo.points(points),
+            # Neither curve reaches its first or last point.
+            lwo.polygons([long, short, short[::-1]], b"CURV", 0x0C00),
+            lwo.polygons([long[:2] + short[:1]]),
+        )
+        edges = {tuple(sorted(edge.vertices)) for edge in obj.data.edges if edge.is_loose}
+        expected = {(x, x + 1) for x in range(1, count - 2)}
+        require(
+            edges == expected,
+            f"a curve with {count} points has {len(edges)} edges, not {len(expected)}",
+        )
+
+
+def validate_bones(folder):
+    """Skelegons become an armature. Their roll isn't checked, it has known faults."""
+    chunks = (
+        lwo.tags("Skin", "Hip", "Leg", "1 0 0"),
+        lwo.layer(pivot=(1, 2, 3), name="Body"),
+        lwo.points([(0, 0, 0), (0, 1, 0), (0, 1, 2), (5, 0, 0), (5, 3, 0)]),
+        lwo.polygons([(0, 1, 2)]),
+        lwo.surface_tags([0]),
+        # The second bone starts where the first one ends, and the third doesn't.
+        lwo.polygons([(0, 1), (1, 2), (3, 4)], b"BONE"),
+        lwo.surface_tags([1, 1, 1]),
+        lwo.polygon_tags(b"BONE", {0: 1, 1: 2}),
+        lwo.polygon_tags(b"BNUP", {0: 3}),
+        lwo.surface("Skin"),
+    )
+    obj = import_synthetic(folder, "bones.lwo", b"LWO2", *chunks)
+    materials = [material.name for material in obj.data.materials]
+    require(materials == ["Skin"], f"the tags of the bones gave the face {materials}")
+    (armature,) = [obj for obj in bpy.data.objects if obj.type == "ARMATURE"]
+    require(armature.name == "ARM_Body", f"the armature is called {armature.name}")
+    found = {
+        bone.name: (
+            bone.parent.name if bone.parent else None,
+            *(armature.matrix_world @ end for end in (bone.head_local, bone.tail_local)),
+        )
+        for bone in armature.data.bones
+    }
+    # The places are the ones in the file, with Y and Z swapped.
+    expected = {
+        "Hip": (None, (0, 0, 0), (0, 0, 1)),
+        "Leg": ("Hip", (0, 0, 1), (0, 2, 1)),
+        "Bone": (None, (5, 0, 0), (5, 0, 3)),
+    }
+    require(found.keys() == expected.keys(), f"the bones are {sorted(found)}")
+    for name, (parent, head, tail) in expected.items():
+        require(found[name][0] == parent, f"the parent of {name} is {found[name][0]}")
+        require(
+            close(found[name][1], head) and close(found[name][2], tail),
+            f"{name} goes from {found[name][1][:]} to {found[name][2][:]}",
+        )
+
+    import_synthetic(folder, "bones.lwo", b"LWO2", *chunks, SKEL_TO_ARM=False)
+    kinds = {obj.type for obj in bpy.data.objects}
+    require(kinds == {"MESH"}, f"without Create Armature there is {kinds}")
+
+
 def validate_selections(folder):
     """Parts, selection sets and smoothing groups."""
     points = [(x, 0, z) for x in range(4) for z in range(2)]
@@ -1269,6 +1338,8 @@ def main():
             ("bumps and reflections", in_folder(validate_bumps_and_reflections)),
             ("gradients", in_folder(validate_gradients)),
             ("curves and metaballs", in_folder(validate_other_polygons)),
+            ("long curves", in_folder(validate_long_curves)),
+            ("bones", in_folder(validate_bones)),
             ("parts and selection sets", in_folder(validate_selections)),
             ("image clips", in_folder(validate_clips)),
             ("unusual files", in_folder(validate_tolerance)),

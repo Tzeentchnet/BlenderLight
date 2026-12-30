@@ -119,5 +119,10 @@ The documents that this compares with are listed in the
 
 ## Known faults
 
-A curve in `LWO2` can have more than 1023 points. The number then uses four more bits,
-which BlenderLight doesn't read, so such a curve comes out wrong. No test file has one.
+Both are about [bones](geometry.md#bones), which no test file has:
+
+- **The roll of a bone** is often wrong. It is made from the up direction in `BNUP`, but
+  a vertical bone gets the same roll for each of the four level directions.
+- **Bones in more than one `POLS` chunk** of a layer get the wrong names and rolls. Their
+  tags are counted from the first bone of the layer, not from the start of the last
+  chunk.
